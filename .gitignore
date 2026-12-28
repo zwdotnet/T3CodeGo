@@ -1,0 +1,28 @@
+# XcodeGen 与 Apple 工具链的本地输出
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcresult/
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+*.ipa
+.build/
+.swiftpm/
+/build/
+
+# 本机设置、凭据和未脱敏的联调材料
+.env
+.env.*
+*.local
+*.p12
+*.mobileprovision
+*.xcuserdatad/
+screenshots_local/
+*.sqlite3
+*.sqlite3-*
+__pycache__/
+.DS_Store
+Thumbs.db

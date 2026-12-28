@@ -1,0 +1,61 @@
+name: T3CodeGo iOS 15
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: M0 / ${{ matrix.lane }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [device, iphone, ipad]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen 2.42.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          curl -fLsS --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o "$archive"
+          echo "a760b4bf97460341316a2c00d8c87b2946c6c2729eb57e9a72abb3ef7bc0ef82  $archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Generate project, build and verify
+        shell: bash
+        run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
+
+      - name: Save build and test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3CodeGo-${{ matrix.lane }}-evidence
+          path: build/evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save unsigned device IPA
+        if: matrix.lane == 'device' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3CodeGo-iOS15-TrollStore
+          path: |
+            build/T3CodeGo-iOS15-TrollStore.ipa
+            build/T3CodeGo-iOS15-TrollStore.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30

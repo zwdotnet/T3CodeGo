@@ -1,0 +1,11 @@
+{
+  "type": "message.dispatch",
+  "createdBy": "user",
+  "creationSource": "mobile",
+  "commandId": "example-command",
+  "threadId": "example-thread",
+  "messageId": "example-message",
+  "text": "请概括当前修改。",
+  "attachments": [],
+  "dispatchMode": { "type": "start_immediately" }
+}

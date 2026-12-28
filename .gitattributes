@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.png binary
+Packages/AgentAppCore/** -text
+Packages/T3ClientCore/Tests/T3ClientCoreTests/Fixtures/** -text

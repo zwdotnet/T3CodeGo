@@ -1,0 +1,12 @@
+{
+  "_tag": "Request",
+  "id": "7",
+  "tag": "orchestration.subscribeThread",
+  "payload": {
+    "threadId": "example-thread",
+    "afterSequence": 42,
+    "requestCompletionMarker": true,
+    "acceptBoundedSnapshot": true
+  },
+  "headers": []
+}

@@ -1,0 +1,100 @@
+name: T3CodeGo
+options:
+  bundleIdPrefix: dev.t3codego
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  xcodeVersion: "16.0"
+
+packages:
+  AgentAppCore:
+    path: Packages/AgentAppCore
+  T3ClientCore:
+    path: Packages/T3ClientCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED[sdk=iphoneos*]: NO
+    CODE_SIGNING_REQUIRED[sdk=iphoneos*]: NO
+
+targets:
+  T3CodeGo:
+    type: application
+    platform: iOS
+    sources:
+      - path: T3CodeGo
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: AgentAppCore
+      - package: T3ClientCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.t3codego.app
+        PRODUCT_NAME: T3CodeGo
+        INFOPLIST_FILE: T3CodeGo/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+
+  T3CodeGoTests:
+    type: bundle.unit-test
+    platform: iOS
+    # 独立测试进程直接编译这些宿主文件，避免触碰已安装 App 的存储。
+    sources:
+      - path: T3CodeGoTests
+      - path: T3CodeGo/App/HostIdentity.swift
+      - path: T3CodeGo/Persistence
+      - path: T3CodeGo/Views/Chat/MarkdownParser.swift
+      - path: T3CodeGo/Views/Chat/PreviewConversation.swift
+      - path: T3CodeGo/Views/Chat/ScrollToMessageRequest.swift
+      - path: Packages/T3ClientCore/Tests/T3ClientCoreTests
+    dependencies:
+      - package: AgentAppCore
+      - package: T3ClientCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.t3codego.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  T3CodeGoUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: T3CodeGoUITests
+    dependencies:
+      - target: T3CodeGo
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.t3codego.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: T3CodeGo
+
+schemes:
+  T3CodeGo:
+    build:
+      targets:
+        T3CodeGo: all
+        T3CodeGoTests: [test]
+        T3CodeGoUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - T3CodeGoTests
+        - T3CodeGoUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
