@@ -7,6 +7,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case pairingConsumed, pairingExpired, exchangeUncertain, unsupportedAuth
     case sessionExpired, sessionRevoked, sessionChanged, proofRejected, readDenied
     case keychain, storage, threadMismatch, threadUnavailable
+    case historyBoundary, liveProtocol, ticketExpired
 
     public var errorDescription: String? {
         switch self {
@@ -34,6 +35,9 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .storage: return "本机数据保存失败，请检查可用空间。"
         case .threadMismatch: return "返回的线程与当前选择不一致，请刷新项目。"
         case .threadUnavailable: return "线程已移除或无法访问，请刷新项目。"
+        case .historyBoundary: return "历史分页边界已失效，请刷新线程后重新加载。"
+        case .liveProtocol: return "实时数据格式与当前版本不兼容，请刷新或检查电脑版本。"
+        case .ticketExpired: return "实时连接票据已过期，正在重新连接。"
         }
     }
 }

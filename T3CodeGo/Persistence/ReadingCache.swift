@@ -31,45 +31,67 @@ struct ReadingPosition: Equatable {
 }
 
 struct ReadingWindow {
+    let windowID: UUID
     let threadId: ThreadID
     let projectId: ProjectID
     let rows: [ReadingItem]
     let fetchedAt: Date
     let historyCursor: String?
     let hasMore: Bool
-    let verifiedBoundary: Bool
+    let slice: TimelineSlice
+    let runStatus: String?
+    let pendingRequests: Int
     var position: ReadingPosition
 
+    /// 同一进程回到前台时，仍可核对磁盘切片以外已加载的正文和锚点。
+    /// 冷启动只有落盘范围，继续使用与该范围同事务保存的游标。
+    var restorationSlice: TimelineSlice {
+        guard rows.count > slice.rows.count else { return slice }
+        return TimelineSlice(rows: rows, cursor: historyCursor, hasMore: hasMore,
+                             verified: slice.verified, sequence: slice.sequence, pageCursors: slice.pageCursors)
+    }
+
     init(snapshot: ThreadBoundedSnapshot, position: ReadingPosition) {
-        let projection = snapshot.projection
-        threadId = projection.thread.id
-        projectId = projection.thread.projectId
-        rows = projection.readingItems
+        self.init(timeline: ThreadTimeline(snapshot: snapshot), position: position)
+    }
+
+    init(timeline: ThreadTimeline, position: ReadingPosition) {
+        windowID = timeline.windowID
+        threadId = timeline.threadId
+        projectId = timeline.projectId
+        rows = timeline.rows
         fetchedAt = Date()
-        historyCursor = snapshot.historyCursor
-        hasMore = snapshot.hasMoreHistory
-        verifiedBoundary = true
+        historyCursor = timeline.historyCursor
+        hasMore = timeline.hasMore
+        slice = timeline.slice(limit: LocalCacheDatabase.maxCachedMessagesPerSession)
+        runStatus = timeline.runStatus
+        pendingRequests = timeline.pendingRequestCount
         self.position = position.valid(in: rows)
     }
 
-    fileprivate init(thread: ThreadListing, state: SessionUIStateRecord, rows: [ReadingItem]) {
+    fileprivate init(thread: ThreadListing, state: SessionUIStateRecord, slice: TimelineSlice) {
+        windowID = UUID()
         threadId = thread.id
         projectId = thread.projectId
-        self.rows = rows
+        self.slice = slice
+        rows = slice.rows
         fetchedAt = Date(timeIntervalSince1970: state.lastSyncedAt)
         historyCursor = state.oldestCursor
         hasMore = state.hasMoreRemote
-        verifiedBoundary = state.isBoundaryVerified
+        runStatus = nil
+        pendingRequests = 0
         position = ReadingPosition(pinned: state.isPinnedToBottom, anchor: state.anchorMessageId).valid(in: rows)
     }
 }
 
 /// 使用连接 UUID 分区。只缓存显示窗口，重新上线时总是取权威快照。
 actor ReadingCache {
-    private struct Row: Codable {
+    private struct Row: Codable, Equatable {
         let version: Int
         let projectId: ProjectID
         let item: ReadingItem
+        let sequence: UInt64?
+        let pageCursor: String?
     }
 
     private let database: LocalCacheDatabase
@@ -102,28 +124,38 @@ actor ReadingCache {
         let saved = database.loadMessagesSync(Row.self, serverId: server, sessionId: thread.id.rawValue)
         guard saved.count == state.loadedRemoteRowCount,
               saved.first?.item.id == state.boundaryFirstMessageId,
-              saved.allSatisfy({ $0.version == 1 && $0.projectId == thread.projectId }),
+              saved.allSatisfy({ $0.version == 1 && $0.projectId == thread.projectId && $0.sequence == saved.first?.sequence }),
               Set(saved.map(\.item.id)).count == saved.count else { return nil }
-        return ReadingWindow(thread: thread, state: state, rows: saved.map(\.item))
+        var cursors: [String: String] = [:]
+        for row in saved { cursors[row.item.id] = row.pageCursor }
+        let slice = TimelineSlice(rows: saved.map(\.item), cursor: state.oldestCursor, hasMore: state.hasMoreRemote,
+                                  verified: state.isBoundaryVerified, sequence: saved.first?.sequence, pageCursors: cursors)
+        return ReadingWindow(thread: thread, state: state, slice: slice)
     }
 
     func save(_ window: ReadingWindow, for id: UUID) throws {
         try Task.checkCancellation()
-        let rows = Array(window.rows.suffix(LocalCacheDatabase.maxCachedMessagesPerSession))
-        // 超过单个窗口的容量时，裁切后不能沿用原窗口的历史游标。
-        let complete = window.verifiedBoundary && rows.count == window.rows.count
+        let slice = window.slice
+        let rows = slice.rows
+        guard rows.count <= LocalCacheDatabase.maxCachedMessagesPerSession,
+              !rows.isEmpty || !slice.hasMore,
+              !slice.verified || !slice.hasMore || slice.cursor?.isEmpty == false else { throw T3Error.storage }
         let position = window.position.valid(in: rows)
         let state = SessionUIStateRecord(
             serverId: id.uuidString, sessionId: window.threadId.rawValue,
             lastOpenedAt: Date().timeIntervalSince1970, isPinnedToBottom: position.pinned,
-            anchorMessageId: position.anchor, oldestCursor: complete ? window.historyCursor : nil,
-            hasMoreRemote: window.hasMore || !complete, loadedRemoteRowCount: rows.count,
+            anchorMessageId: position.anchor, oldestCursor: slice.verified ? slice.cursor : nil,
+            hasMoreRemote: slice.hasMore, loadedRemoteRowCount: rows.count,
             lastSyncedAt: window.fetchedAt.timeIntervalSince1970, boundaryFirstMessageId: rows.first?.id,
-            isBoundaryVerified: complete
+            isBoundaryVerified: slice.verified
         )
-        let values = rows.map { (id: $0.id, value: Row(version: 1, projectId: window.projectId, item: $0)) }
+        let values = rows.map { row in
+            (id: row.id, value: Row(version: 1, projectId: window.projectId, item: row,
+                                    sequence: slice.sequence, pageCursor: slice.pageCursors[row.id]))
+        }
         database.saveMessagesAndUIState(values, serverId: state.serverId, sessionId: state.sessionId, uiState: state)
-        guard database.loadSessionUIStateSync(serverId: state.serverId, sessionId: state.sessionId) == state else {
+        guard database.loadSessionUIStateSync(serverId: state.serverId, sessionId: state.sessionId) == state,
+              database.loadMessagesSync(Row.self, serverId: state.serverId, sessionId: state.sessionId) == values.map(\.value) else {
             throw T3Error.storage
         }
     }
@@ -132,7 +164,7 @@ actor ReadingCache {
         guard !Task.isCancelled,
               var state = database.loadSessionUIStateSync(serverId: connection.uuidString, sessionId: window.threadId.rawValue),
               state.lastSyncedAt == window.fetchedAt.timeIntervalSince1970 else { return }
-        let retained = window.rows.suffix(state.loadedRemoteRowCount)
+        let retained = window.slice.rows
         guard position.pinned || retained.contains(where: { $0.id == position.anchor }) else { return }
         state.isPinnedToBottom = position.pinned
         state.anchorMessageId = position.pinned ? nil : position.anchor

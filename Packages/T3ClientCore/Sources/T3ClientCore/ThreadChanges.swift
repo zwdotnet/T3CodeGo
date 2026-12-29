@@ -1,0 +1,69 @@
+import Foundation
+
+struct ThreadRun: Decodable, Sendable {
+    let id: String
+    let threadId: ThreadID
+    let ordinal: UInt64
+    let status: String
+
+    var active: Bool { ["preparing", "queued", "starting", "running", "waiting"].contains(status) }
+}
+
+struct RuntimeRequest: Decodable, Sendable {
+    let id: String
+    let kind: String
+    let status: String
+}
+
+struct SubagentSummary: Decodable, Sendable {
+    let id: String
+    let threadId: ThreadID
+    let status: String
+    let title: String?
+}
+
+enum ThreadChange: Decodable, Sendable {
+    case synchronized
+    case snapshot(ThreadBoundedSnapshot)
+    case event(UInt64, ThreadID?, Mutation)
+
+    enum Mutation: Sendable {
+        case message(ThreadMessage)
+        case item(TurnItem)
+        case run(ThreadRun)
+        case request(RuntimeRequest)
+        case subagent(SubagentSummary)
+        case skipped
+    }
+
+    private enum Keys: CodingKey { case kind, sequence, event, eventType, threadId, type, payload }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        switch try fields.decode(String.self, forKey: .kind) {
+        case "synchronized": self = .synchronized
+        case "snapshot": self = .snapshot(try ThreadBoundedSnapshot(from: decoder, stream: true))
+        case "unknown-event":
+            _ = try fields.decode(String.self, forKey: .eventType)
+            self = .event(try fields.decode(UInt64.self, forKey: .sequence), nil, .skipped)
+        case "event":
+            let sequence = try fields.decode(UInt64.self, forKey: .sequence)
+            let event = try fields.nestedContainer(keyedBy: Keys.self, forKey: .event)
+            let thread = try event.decodeIfPresent(ThreadID.self, forKey: .threadId)
+            let mutation: Mutation
+            switch try event.decode(String.self, forKey: .type) {
+            case "message.updated": mutation = .message(try event.decode(ThreadMessage.self, forKey: .payload))
+            case "turn-item.updated": mutation = .item(try event.decode(TurnItem.self, forKey: .payload))
+            case "run.created", "run.updated": mutation = .run(try event.decode(ThreadRun.self, forKey: .payload))
+            case "runtime-request.updated": mutation = .request(try event.decode(RuntimeRequest.self, forKey: .payload))
+            case "subagent.updated": mutation = .subagent(try event.decode(SubagentSummary.self, forKey: .payload))
+            default:
+                self = .event(sequence, thread, .skipped)
+                return
+            }
+            guard thread != nil else { throw T3Error.liveProtocol }
+            self = .event(sequence, thread, mutation)
+        default: throw T3Error.liveProtocol
+        }
+    }
+}

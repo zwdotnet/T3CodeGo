@@ -5,14 +5,29 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     public enum Kind: String, Codable, Sendable { case user, assistant, notice, activity }
     public let id: String
     public let kind: Kind
-    public let text: String
-    public let streaming: Bool
+    public internal(set) var text: String
+    public internal(set) var streaming: Bool
     public let activityType: String?
-    public let status: String?
+    public internal(set) var status: String?
     public let exitCode: Int?
+    // 旧版缓存没有这些关联字段，仍可离线显示。
+    public let messageId: MessageID?
+    let local: Bool?
+    let runId: String?
+    let ordinal: UInt64?
+    let requestId: String?
+    let subagentId: String?
+    let queuedInput: Bool?
 
     init(_ row: ProjectedTurnItem) {
         let item = row.item
+        local = row.visibility == .local
+        messageId = item.messageId
+        runId = item.runId
+        ordinal = item.ordinal
+        requestId = item.requestId
+        subagentId = item.subagentId
+        queuedInput = item.inputIntent == "queued_turn"
         let source = row.sourceThreadId.rawValue
         id = "\(source.utf8.count):\(source)\(row.sourceItemId.rawValue)"
         switch item.type {
@@ -28,8 +43,19 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
         exitCode = item.exitCode
     }
 
+    static func messageRowID(_ id: MessageID) -> String {
+        "message-" + id.rawValue
+    }
+
     init(_ message: ThreadMessage) {
-        id = "message-" + message.id.rawValue
+        local = true
+        messageId = message.id
+        runId = message.runId
+        ordinal = nil
+        requestId = nil
+        subagentId = nil
+        queuedInput = nil
+        id = Self.messageRowID(message.id)
         switch message.role {
         case .user: kind = .user
         case .assistant: kind = .assistant

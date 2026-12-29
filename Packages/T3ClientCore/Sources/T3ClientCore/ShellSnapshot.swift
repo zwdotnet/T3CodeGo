@@ -20,10 +20,10 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct ShellSnapshot: Codable, Equatable, Sendable {
-    public let snapshotSequence: UInt64
-    public let projects: [ProjectSummary]
-    public let threads: [ThreadListing]
-    public let archivedThreads: [ThreadListing]
+    public internal(set) var snapshotSequence: UInt64
+    public internal(set) var projects: [ProjectSummary]
+    public internal(set) var threads: [ThreadListing]
+    public internal(set) var archivedThreads: [ThreadListing]
 
     private enum CodingKeys: CodingKey { case snapshotSequence, projects, threads, archivedThreads }
 

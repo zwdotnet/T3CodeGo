@@ -95,35 +95,16 @@ struct ChatPreviewView: View {
     }
 
     private func process(id: String, steps: [String], expanded: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if expanded {
-                ForEach(steps, id: \.self) { step in
-                    HStack {
-                        Image(systemName: "checkmark.circle").accessibilityHidden(true)
-                        Text(step)
-                    }
-                    .font(.subheadline)
-                    .foregroundColor(theme.textSecondary)
+        ProcessDisclosure(title: "\(steps.count) 个步骤", expanded: expanded, theme: theme,
+                          handle: handle, identifier: "chat.process", toggle: { expandedID = expanded ? nil : id }) {
+            ForEach(steps, id: \.self) { step in
+                HStack {
+                    Image(systemName: "checkmark.circle").accessibilityHidden(true)
+                    Text(step)
                 }
-            }
-            Button {
-                handle.preserveAnchorOnNextResize()
-                expandedID = expanded ? nil : id
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "list.bullet")
-                    Text("\(steps.count) 个步骤")
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
-                }
-                .font(.subheadline.weight(.medium))
+                .font(.subheadline)
                 .foregroundColor(theme.textSecondary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(Text(expanded ? "已展开" : "已折叠"))
-            .accessibilityIdentifier("chat.process")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -206,7 +206,7 @@ final class M1Tests: XCTestCase {
     #endif
 }
 
-private struct TestProofs: ProofProvider {
+struct TestProofs: ProofProvider {
     func makeKey() -> Data { Data(UUID().uuidString.utf8) }
     func sign(method: String, url: URL, key: Data, accessToken: String?) throws -> String {
         guard !key.isEmpty, method == "POST" ? accessToken == nil : accessToken != nil else { throw T3Error.proofRejected }
@@ -214,7 +214,7 @@ private struct TestProofs: ProofProvider {
     }
 }
 
-private final class TestVault: CredentialVault, @unchecked Sendable {
+final class TestVault: CredentialVault, @unchecked Sendable {
     private let lock = NSLock()
     private var records: [UUID: Data] = [:]
     private var fail = false
@@ -245,7 +245,7 @@ private final class TestVault: CredentialVault, @unchecked Sendable {
     }
 }
 
-private actor TestHost: HTTPTransport {
+actor TestHost: HTTPTransport {
     enum Mode {
         case standard, device, redirect, otherPort, blocked, missingVersion, newHost, proofError
         case anonymous, denied, legacy, differentSession, lost, expiredLink, wrongThread
@@ -326,6 +326,10 @@ private actor TestHost: HTTPTransport {
             return try reply(state)
         }
         XCTAssertNotNil(auth)
+        if url.path.hasSuffix("/api/auth/websocket-ticket/rpc") {
+            XCTAssertEqual(request.httpMethod, "POST")
+            return try reply(["ticket": UUID().uuidString, "expiresAt": "1970-01-01T00:02:00Z"])
+        }
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-t3-orchestration-protocol"), "2")
         if url.path.hasSuffix("/api/orchestration/shell") {
             counts.shells += 1

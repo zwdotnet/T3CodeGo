@@ -20,7 +20,6 @@ struct RootContainerView: View {
     @State private var drawerOpen = false
     @State private var panel: Panel?
     @State private var removing: ConnectionProfile?
-    @State private var needsRefresh = false
     @State private var preview: PreviewConversation?
 
     private enum Panel: String, Identifiable {
@@ -91,11 +90,8 @@ struct RootContainerView: View {
                   secondaryButton: .cancel(Text("取消")))
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background { needsRefresh = true }
-            if phase == .active && needsRefresh {
-                needsRefresh = false
-                store.refresh()
-            }
+            if phase == .background { store.suspend() }
+            if phase == .active { store.resume() }
         }
     }
 
@@ -251,7 +247,10 @@ struct RootContainerView: View {
         if store.offline || store.issue != nil || store.saveFailed {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    if store.offline { Label("离线 · 仅显示本机缓存", systemImage: "wifi.slash") }
+                    if store.offline {
+                        Label(store.livePhase == .reconnecting ? "连接中断 · 正在重连" : "离线 · 仅显示本机缓存",
+                              systemImage: "wifi.slash")
+                    }
                     if let issue = store.issue { Text(issue.localizedDescription) }
                     if store.saveFailed { Text("新内容未能写入缓存，请检查本机存储。") }
                 }
@@ -263,10 +262,17 @@ struct RootContainerView: View {
             .background(Color.orange.opacity(0.12))
         }
         if let window = store.window {
-            ThreadReaderView(connection: host.id, window: window, theme: theme, cached: store.cachedWindow) { position in
-                store.updatePosition(position, threadId: window.threadId, fetchedAt: window.fetchedAt)
-            }
-            .id(host.id.uuidString + window.threadId.rawValue)
+            ThreadReaderView(
+                connection: host.id, window: window, theme: theme, cached: store.cachedWindow,
+                canLoadHistory: store.canLoadHistory, loadingHistory: store.loadingHistory, historyIssue: store.historyIssue,
+                onEarlier: { automatic in
+                    store.loadEarlier(windowID: window.windowID, cursor: window.historyCursor, automatic: automatic)
+                },
+                onPosition: { position in
+                    store.updatePosition(position, connection: host.id, windowID: window.windowID)
+                }
+            )
+            .id(window.windowID)
         } else {
             VStack(spacing: 16) {
                 if store.loading || store.changingConnection {

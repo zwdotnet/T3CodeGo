@@ -22,6 +22,17 @@ public struct RPCRequest<Payload: RPCPayload>: Encodable, Sendable {
     }
 }
 
+public struct SubscribeShell: RPCPayload {
+    public static let method = "orchestration.subscribeShell"
+    public let afterSequence: UInt64
+    public let httpSnapshotFallback = true
+    public let requestCompletionMarker = true
+
+    public init(afterSequence: UInt64) {
+        self.afterSequence = afterSequence
+    }
+}
+
 public struct SubscribeThread: RPCPayload, Decodable {
     public static let method = "orchestration.subscribeThread"
     public let threadId: ThreadID

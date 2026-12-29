@@ -16,7 +16,7 @@ public struct T3Service: Sendable {
     }
 
     func discover(_ url: URL, expected: String? = nil) async throws -> EnvironmentDescriptor {
-        let host: EnvironmentDescriptor = try await http.get(.environment, on: url)
+        let host: EnvironmentDescriptor = try await http.request(.environment, on: url)
         guard host.orchestrationProtocolVersion == OrchestrationV2.version else {
             throw T3Error.unsupportedVersion(host.orchestrationProtocolVersion)
         }
@@ -29,7 +29,7 @@ public struct T3Service: Sendable {
 
     public func inspect(_ link: PairingLink) async throws -> PairingPreview {
         let host = try await discover(link.baseURL)
-        let anonymous: SessionState = try await http.get(.session, on: link.baseURL)
+        let anonymous: SessionState = try await http.request(.session, on: link.baseURL)
         let methods = anonymous.auth.sessionMethods
         let kind: TokenKind
         if host.capabilities.accessTokenRenewal == true && methods.contains(TokenKind.dpop.method) {
@@ -56,7 +56,7 @@ public struct T3Service: Sendable {
         var grant = try SessionGrant(profile: profile, response: response, key: key, now: now())
         let state: SessionState
         do {
-            state = try await http.get(.session, on: profile.baseURL, using: grant)
+            state = try await http.request(.session, on: profile.baseURL, using: grant)
         } catch let error as T3Error where error == .network || error == .invalidResponse {
             throw T3Error.exchangeUncertain
         }

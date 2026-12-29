@@ -34,6 +34,18 @@ public actor EnvironmentSession {
         return (snapshot, access)
     }
 
+    func history(_ request: HistoryRequest) async throws -> ThreadHistoryPage {
+        let (page, _): (ThreadHistoryPage, SessionAccess) = try await read(.history(request.threadId, request.cursor))
+        return page
+    }
+
+    func upgrade() async throws -> SocketUpgrade {
+        let (ticket, access): (SocketTicket, SessionAccess) = try await read(.ticket)
+        try checkActive()
+        guard let grant else { throw T3Error.sessionExpired }
+        return try SocketUpgrade(ticket: ticket, grant: grant, access: access, service: service)
+    }
+
     private func checkActive() throws {
         try Task.checkCancellation()
         if closed { throw CancellationError() }
@@ -61,10 +73,10 @@ public actor EnvironmentSession {
 
     private func load<T: Decodable>(_ endpoint: Endpoint, using active: SessionGrant) async throws -> (T, SessionAccess) {
         try checkActive()
-        let state: SessionState = try await service.http.get(.session, on: profile.baseURL, using: active)
+        let state: SessionState = try await service.http.request(.session, on: profile.baseURL, using: active)
         let access = try state.access(for: active)
         try checkActive()
-        let value: T = try await service.http.get(endpoint, on: profile.baseURL, using: active)
+        let value: T = try await service.http.request(endpoint, on: profile.baseURL, using: active)
         try checkActive()
         return (value, access)
     }
@@ -88,7 +100,7 @@ public actor EnvironmentSession {
         try checkActive()
         var replacement = try SessionGrant(profile: profile, response: result, key: key, now: service.now())
         replacement.sessionId = previous.sessionId
-        let state: SessionState = try await service.http.get(.session, on: profile.baseURL, using: replacement)
+        let state: SessionState = try await service.http.request(.session, on: profile.baseURL, using: replacement)
         _ = try state.access(for: replacement)
         replacement.sessionId = state.sessionId
         try checkActive()

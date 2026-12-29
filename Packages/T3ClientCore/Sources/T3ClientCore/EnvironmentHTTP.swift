@@ -12,7 +12,7 @@ protocol HTTPTransport: Sendable {
 
 /// 每一次授权只对最初构造的 URL 有效，重定向交由调用方显式处理。
 final class DirectTransport: NSObject, URLSessionTaskDelegate, HTTPTransport {
-    private static let session: URLSession = {
+    static func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -22,8 +22,10 @@ final class DirectTransport: NSObject, URLSessionTaskDelegate, HTTPTransport {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 40
-        return URLSession(configuration: config, delegate: DirectTransport(), delegateQueue: nil)
-    }()
+        return config
+    }
+
+    private static let session = URLSession(configuration: configuration(), delegate: DirectTransport(), delegateQueue: nil)
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -40,6 +42,7 @@ final class DirectTransport: NSObject, URLSessionTaskDelegate, HTTPTransport {
 
 enum Endpoint: Equatable {
     case environment, session, exchange, shell, bounded(ThreadID)
+    case ticket, socket, history(ThreadID, String)
 
     func url(on base: URL) throws -> URL {
         guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false),
@@ -52,13 +55,24 @@ enum Endpoint: Equatable {
         case .session: path = "/api/auth/session"
         case .exchange: path = "/oauth/token"
         case .shell: path = "/api/orchestration/shell"
-        case .bounded(let id):
+        case .ticket: path = "/api/auth/websocket-ticket/rpc"
+        case .socket: path = "/ws"
+        case .bounded(let id), .history(let id, _):
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
             guard id.rawValue != ".", id.rawValue != "..",
                   let segment = id.rawValue.addingPercentEncoding(withAllowedCharacters: allowed) else {
                 throw T3Error.threadMismatch
             }
-            path = "/api/orchestration/threads/" + segment + "/bounded"
+            let root = "/api/orchestration/threads/" + segment
+            if case .history(_, let cursor) = self {
+                guard let encoded = cursor.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+                    throw T3Error.historyBoundary
+                }
+                path = root + "/history"
+                parts.percentEncodedQuery = "cursor=" + encoded + "&view=conversation"
+            } else {
+                path = root + "/bounded"
+            }
         }
         parts.percentEncodedPath += path
         guard let url = parts.url, url.scheme == base.scheme, url.host == base.host, url.port == base.port else {
@@ -78,23 +92,27 @@ struct EnvironmentHTTP: Sendable {
     let transport: any HTTPTransport
     let proofs: any ProofProvider
 
-    func get<T: Decodable>(_ endpoint: Endpoint, on base: URL, using grant: SessionGrant? = nil) async throws -> T {
+    func request<T: Decodable>(_ endpoint: Endpoint, on base: URL, using grant: SessionGrant? = nil) async throws -> T {
         let url = try endpoint.url(on: base)
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        let method = endpoint == .ticket ? "POST" : "GET"
+        request.httpMethod = method
         if let grant {
             guard grant.profile.baseURL == base else { throw T3Error.environmentChanged }
             request.setValue(grant.kind.rawValue + " " + grant.token, forHTTPHeaderField: "Authorization")
             if let key = grant.deviceKey {
-                let proof = try proofs.sign(method: "GET", url: url, key: key, accessToken: grant.token)
+                let proof = try proofs.sign(method: method, url: url, key: key, accessToken: grant.token)
                 request.setValue(proof, forHTTPHeaderField: "DPoP")
             }
         }
         switch endpoint {
-        case .shell, .bounded:
+        case .shell, .bounded, .history:
             guard grant != nil else { throw T3Error.sessionExpired }
             request.setValue(String(OrchestrationV2.version), forHTTPHeaderField: OrchestrationV2.versionHeader)
-        default: break
+        case .ticket:
+            guard grant != nil else { throw T3Error.sessionExpired }
+        case .exchange, .socket: throw T3Error.invalidLink
+        case .environment, .session: break
         }
         return try await execute(request)
     }

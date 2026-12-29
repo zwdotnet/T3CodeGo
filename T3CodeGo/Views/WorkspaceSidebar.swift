@@ -90,9 +90,15 @@ struct WorkspaceSidebar: View {
     }
 
     private var connectionDescription: String {
+        if store.livePhase == .reconnecting { return "连接中断 · 正在重连" }
         if store.offline { return "离线 · 仅显示本机缓存" }
         guard let access = store.access else { return store.loading ? "正在连接…" : "未验证会话" }
-        return (access.canOperate ? "已授予读取和操作" : "只读授权") + " · " + access.kind.rawValue
+        let authorization = (access.canOperate ? "已授予读取和操作" : "只读授权") + " · " + access.kind.rawValue
+        switch store.livePhase {
+        case .synchronized: return authorization + " · 已同步"
+        case .connecting: return authorization + " · 同步中"
+        default: return authorization
+        }
     }
 
     private func projectLabel(_ project: ProjectSummary, selected: Bool) -> some View {
@@ -152,6 +158,9 @@ private struct ProjectThreads: View {
             }
         }
         .padding(.leading, 16)
+        .onChange(of: archived.contains { $0.id == selected }) { isArchived in
+            if isArchived { showArchive = true }
+        }
     }
 
     private func row(_ thread: ThreadListing) -> some View {

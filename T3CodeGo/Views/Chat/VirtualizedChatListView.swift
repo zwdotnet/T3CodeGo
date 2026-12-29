@@ -510,6 +510,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         reportContentWidthIfNeeded(contentWidth)
 
         if widthChanged {
+            let readingAnchor = isPinnedToBottom ? nil : visibleAnchor()
             UIView.performWithoutAnimation {
                 layout.clearHeightCache()
                 layout.invalidateLayout()
@@ -527,6 +528,11 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
                     jumpToLayoutBottomBeforeLayout()
                 }
                 collectionView.layoutIfNeeded()
+                if let anchor = readingAnchor, let frame = layout.frame(forId: anchor.id) {
+                    applyOffsetY(frame.minY - anchor.screenY, animated: false)
+                    settleVisibleHeights(pinBottom: false, pinnedAnchorId: anchor.id, pinnedAnchorScreenY: anchor.screenY)
+                    return
+                }
                 settleVisibleHeights(pinBottom: isPinnedToBottom)
                 if isPinnedToBottom && !items.isEmpty {
                     applyOffsetY(maxOffsetY, animated: false)
@@ -640,18 +646,8 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         }
 
         // Structural update: append new turn, prepend 60 older messages, remove failed message, etc.
-        let anchorInfo: (id: String, screenY: CGFloat)? = {
-            guard preserveAnchorOnNextResize || !isPinnedToBottom else { return nil }
-            let newIdSet = Set(newItems.map(\.id))
-            let visible = collectionView.indexPathsForVisibleItems.sorted { $0.item < $1.item }
-            for ip in visible where ip.item < oldItems.count {
-                let candidateId = oldItems[ip.item].id
-                if newIdSet.contains(candidateId), let frame = layout.frame(forId: candidateId) {
-                    return (candidateId, frame.minY - collectionView.contentOffset.y)
-                }
-            }
-            return nil
-        }()
+        let anchorInfo = preserveAnchorOnNextResize || !isPinnedToBottom
+            ? visibleAnchor(retaining: Set(newItems.map(\.id))) : nil
         let shouldPreserveAnchor = preserveAnchorOnNextResize
         preserveAnchorOnNextResize = false
 
@@ -831,6 +827,16 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         }
         reportReadingPosition()
         return true
+    }
+
+    private func visibleAnchor(retaining retained: Set<String>? = nil) -> (id: String, screenY: CGFloat)? {
+        let visible = collectionView.indexPathsForVisibleItems.sorted { $0.item < $1.item }
+        for path in visible where path.item < items.count {
+            let id = items[path.item].id
+            guard retained?.contains(id) != false, let frame = layout.frame(forId: id) else { continue }
+            return (id, frame.minY - collectionView.contentOffset.y)
+        }
+        return nil
     }
 
     private func resolveTopVisibleMessageId() -> String? {
@@ -1115,6 +1121,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
         setPinnedToBottom(distanceFromBottom <= pinThreshold)
+        reportReadingPosition()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1131,8 +1138,11 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
                 if distFromTop <= nearTopTriggerDistance {
                     if !hasNotifiedNearTopForCurrentApproach {
                         hasNotifiedNearTopForCurrentApproach = true
+                        let session = currentSessionKey
+                        let notify = onNearTop
                         DispatchQueue.main.async { [weak self] in
-                            self?.onNearTop?()
+                            guard self?.currentSessionKey == session else { return }
+                            notify?()
                         }
                     }
                 } else if distFromTop > nearTopTriggerDistance + 120 {

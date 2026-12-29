@@ -13,13 +13,23 @@ public struct ThreadBoundedSnapshot: Decodable, Sendable {
     }
 
     public init(from decoder: Decoder) throws {
+        try self.init(from: decoder, stream: false)
+    }
+
+    init(from decoder: Decoder, stream: Bool) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         snapshotSequence = try fields.decode(UInt64.self, forKey: .snapshotSequence)
         projection = try fields.decode(ThreadProjection.self, forKey: .projection)
-        hasMoreHistory = try fields.decode(Bool.self, forKey: .hasMoreHistory)
-        // bounded 的两个键必须存在，空窗口可明确给 null。游标按原值保存。
-        historyCursor = try fields.decode(String?.self, forKey: .historyCursor)
-        latestLocalTurnOrdinal = try fields.decode(UInt64?.self, forKey: .latestLocalTurnOrdinal)
+        if stream {
+            historyCursor = try fields.decodeIfPresent(String.self, forKey: .historyCursor)
+            hasMoreHistory = try fields.decodeIfPresent(Bool.self, forKey: .hasMoreHistory) ?? (historyCursor != nil)
+            latestLocalTurnOrdinal = try fields.decodeIfPresent(UInt64.self, forKey: .latestLocalTurnOrdinal)
+        } else {
+            // HTTP bounded 的两个键必须存在，空窗口可明确给 null。
+            hasMoreHistory = try fields.decode(Bool.self, forKey: .hasMoreHistory)
+            historyCursor = try fields.decode(String?.self, forKey: .historyCursor)
+            latestLocalTurnOrdinal = try fields.decode(UInt64?.self, forKey: .latestLocalTurnOrdinal)
+        }
         if let cursor = historyCursor {
             guard !cursor.isEmpty, cursor == cursor.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 throw DecodingError.dataCorruptedError(forKey: .historyCursor, in: fields,
@@ -36,9 +46,12 @@ public struct ThreadProjection: Decodable, Sendable {
     public let thread: ThreadSummary
     public let messages: [ThreadMessage]
     public let visibleTurnItems: [ProjectedTurnItem]
+    let runs: [ThreadRun]
+    let runtimeRequests: [RuntimeRequest]
+    let subagents: [SubagentSummary]
 
     private enum CodingKeys: CodingKey {
-        case thread, messages, visibleTurnItems
+        case thread, messages, visibleTurnItems, runs, runtimeRequests, subagents
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +59,9 @@ public struct ThreadProjection: Decodable, Sendable {
         thread = try fields.decode(ThreadSummary.self, forKey: .thread)
         messages = try fields.decode([ThreadMessage].self, forKey: .messages)
         visibleTurnItems = try fields.decode([ProjectedTurnItem].self, forKey: .visibleTurnItems)
+        runs = try fields.decodeIfPresent([ThreadRun].self, forKey: .runs) ?? []
+        runtimeRequests = try fields.decodeIfPresent([RuntimeRequest].self, forKey: .runtimeRequests) ?? []
+        subagents = try fields.decodeIfPresent([SubagentSummary].self, forKey: .subagents) ?? []
 
         // 继承条目允许来自另一个线程。本地条目的来源和内容必须属于当前线程。
         var seen: [ThreadID: Set<TurnItemID>] = [:]
@@ -76,6 +92,7 @@ public struct ThreadMessage: Decodable, Sendable {
     public let id: MessageID
     public let threadId: ThreadID
     public let role: Role
+    public let runId: String?
     public let text: String
     public let streaming: Bool
 }
@@ -93,6 +110,9 @@ public struct ProjectedTurnItem: Decodable, Sendable {
 }
 
 public struct TurnItem: Decodable, Sendable {
+    private struct Question: Decodable { let question: String }
+    private struct Step: Decodable { let text: String }
+
     public let id: TurnItemID
     public let threadId: ThreadID
     public let type: String
@@ -102,10 +122,16 @@ public struct TurnItem: Decodable, Sendable {
     public let status: String?
     public let streaming: Bool
     public let exitCode: Int?
+    let ordinal: UInt64?
+    let runId: String?
+    let requestId: String?
+    let subagentId: String?
+    let inputIntent: String?
 
     private enum CodingKeys: CodingKey {
         case id, threadId, type, messageId, text, title, status, streaming, exitCode
         case message, markdown, input, description, fileName, prompt, summary, toolName, pattern
+        case ordinal, runId, requestId, subagentId, inputIntent, progress, result, questions, steps
     }
 
     public init(from decoder: Decoder) throws {
@@ -113,6 +139,11 @@ public struct TurnItem: Decodable, Sendable {
         id = try fields.decode(TurnItemID.self, forKey: .id)
         threadId = try fields.decode(ThreadID.self, forKey: .threadId)
         type = try fields.decode(String.self, forKey: .type)
+        ordinal = try fields.decodeIfPresent(UInt64.self, forKey: .ordinal)
+        runId = try fields.decodeIfPresent(String.self, forKey: .runId)
+        requestId = try fields.decodeIfPresent(String.self, forKey: .requestId)
+        subagentId = try fields.decodeIfPresent(String.self, forKey: .subagentId)
+        inputIntent = try fields.decodeIfPresent(String.self, forKey: .inputIntent)
         title = try fields.decodeIfPresent(String.self, forKey: .title)
         status = try fields.decodeIfPresent(String.self, forKey: .status)
         streaming = try fields.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
@@ -127,6 +158,12 @@ public struct TurnItem: Decodable, Sendable {
             text = try fields.decode(String.self, forKey: .text)
         case "proposed_plan":
             text = try fields.decodeIfPresent(String.self, forKey: .markdown)
+        case "reasoning":
+            text = try fields.decode(String.self, forKey: .text)
+        case "subagent":
+            let detail = try fields.decodeIfPresent(String.self, forKey: .result)
+                ?? fields.decodeIfPresent(String.self, forKey: .progress)
+            text = detail.map { String($0.prefix(180)) }
         case "system_notice", "run_interrupt_request", "run_interrupt_result":
             text = try fields.decodeIfPresent(String.self, forKey: .message)
         case "notification", "compaction", "handoff":
@@ -143,6 +180,10 @@ public struct TurnItem: Decodable, Sendable {
             text = try fields.decodeIfPresent(String.self, forKey: .fileName)
         case "approval_request":
             text = try fields.decodeIfPresent(String.self, forKey: .prompt)
+        case "user_input_request":
+            text = try fields.decodeIfPresent([Question].self, forKey: .questions)?.map(\.question).joined(separator: "\n")
+        case "todo_list":
+            text = try fields.decodeIfPresent([Step].self, forKey: .steps)?.map(\.text).joined(separator: "\n")
         default:
             text = nil
         }

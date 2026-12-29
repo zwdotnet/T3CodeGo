@@ -52,7 +52,17 @@ final class OrchestrationV2Tests: XCTestCase {
             "approval_request", "user_input_request", "todo_list", "user_message"
         ])
         XCTAssertEqual(rows.compactMap(\.item.messageId), projection.messages.map(\.id))
-        XCTAssertEqual(rows.compactMap(\.item.text), projection.messages.map(\.text))
+        let messages = rows.filter { $0.item.messageId != nil }
+        XCTAssertEqual(messages.compactMap(\.item.text), projection.messages.map(\.text))
+        let timeline = ThreadTimeline(snapshot: snapshot)
+        XCTAssertEqual(timeline.rows.map(\.kind), [.user, .activity, .activity, .assistant,
+                                                  .activity, .activity, .activity, .user])
+        XCTAssertEqual(timeline.runStatus, "waiting")
+        XCTAssertEqual(timeline.pendingRequestCount, 2)
+        XCTAssertEqual(timeline.rows.first { $0.activityType == "user_input_request" }?.text,
+                       "Which clients should be checked?")
+        XCTAssertEqual(timeline.rows.first { $0.activityType == "todo_list" }?.text,
+                       "Read contracts\nVerify Swift fixtures")
     }
 
     func testEncodeTextSubmissionAndDispatchEnvelope() throws {

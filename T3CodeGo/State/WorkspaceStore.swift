@@ -16,6 +16,9 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var cachedWindow = false
     @Published private(set) var offline = false
     @Published private(set) var saveFailed = false
+    @Published private(set) var livePhase: LiveUpdate.Phase?
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var historyIssue: T3Error?
 
     let service = T3Service()
     private let vault = KeychainCredentialVault()
@@ -24,12 +27,21 @@ final class WorkspaceStore: ObservableObject {
     private let monitor = NWPathMonitor()
     private var session: EnvironmentSession?
     private var loadTask: Task<Void, Never>?
+    private var live: LiveWorkspace?
+    private var liveTask: Task<Void, Never>?
+    private var historyTask: Task<Void, Never>?
+    private var checkpointTimer: Task<Void, Never>?
+    private var checkpointWrite: Task<Void, Never>?
+    private var shellChanged = false
+    private var windowChanged = false
     private var generation = UUID()
     private var restoreSelection = false
     private var started = false
+    private var suspended = false
     private var networkWasDown = false
 
     var active: ConnectionProfile? { directory.active }
+    var canLoadHistory: Bool { livePhase == .synchronized && !offline && !loadingHistory }
     var thread: ThreadListing? {
         guard let workspace, let id = workspace.threadId else { return nil }
         return workspace.snapshot.thread(id)
@@ -58,12 +70,34 @@ final class WorkspaceStore: ObservableObject {
     private func networkChanged(down: Bool) {
         let restored = networkWasDown && !down
         networkWasDown = down
-        guard active != nil, !changingConnection else { return }
+        guard active != nil, !changingConnection, !suspended else { return }
         if down {
             offline = true
             access = nil
             cachedWindow = window != nil
-        } else if restored { refresh() }
+            historyTask?.cancel()
+            historyTask = nil
+            loadingHistory = false
+            writeCheckpoint()
+        } else if restored {
+            if let live {
+                Task { await live.networkRestored() }
+            } else {
+                refresh()
+            }
+        }
+    }
+
+    func suspend() {
+        suspended = true
+        cancelLoad()
+        access = nil
+    }
+
+    func resume() {
+        guard suspended else { return }
+        suspended = false
+        refresh()
     }
 
     func restore() async {
@@ -93,12 +127,16 @@ final class WorkspaceStore: ObservableObject {
         await session?.close()
         session = nil
         // 等待已经进入缓存 actor 的写入结束，以免在移除目录后重新写出旧连接。
+        await checkpointWrite?.value
         await cache.flush()
         do {
             directory = try await operation()
         } catch {
             changingConnection = false
-            if let active { session = EnvironmentSession(profile: active, vault: vault, service: service) }
+            if let active {
+                session = EnvironmentSession(profile: active, vault: vault, service: service)
+                refresh()
+            }
             throw error
         }
         workspace = nil
@@ -117,17 +155,14 @@ final class WorkspaceStore: ObservableObject {
 
     func refresh() {
         guard active != nil, !changingConnection else { return }
-        load(refreshShell: true)
+        load(refreshShell: true, resetHistory: needsNewBoundary)
     }
 
     func chooseProject(_ id: ProjectID) {
         guard var selected = workspace, !changingConnection else { return }
         selected.projectId = id
         selected.threadId = nil
-        workspace = selected
-        window = nil
-        cachedWindow = false
-        load(refreshShell: false)
+        load(refreshShell: false, selection: selected)
     }
 
     func open(_ listing: ThreadListing) {
@@ -135,32 +170,46 @@ final class WorkspaceStore: ObservableObject {
               selected.snapshot.thread(listing.id)?.projectId == listing.projectId else { return }
         selected.projectId = listing.projectId
         selected.threadId = listing.id
-        workspace = selected
-        if window?.threadId != listing.id {
-            window = nil
-            cachedWindow = false
-        }
-        load(refreshShell: false)
+        load(refreshShell: false, selection: selected, resetHistory: window?.threadId == listing.id && needsNewBoundary)
     }
 
     private func cancelLoad() {
+        writeCheckpoint()
         generation = UUID()
         loadTask?.cancel()
         loadTask = nil
+        liveTask?.cancel()
+        liveTask = nil
+        live = nil
+        livePhase = nil
+        historyTask?.cancel()
+        historyTask = nil
+        loadingHistory = false
+        historyIssue = nil
         loading = false
     }
 
-    private func load(refreshShell: Bool) {
-        guard let session, let active else { return }
+    private func load(refreshShell: Bool, selection: CachedWorkspace? = nil, resetHistory: Bool = false) {
+        guard let session, let active, !suspended else { return }
         cancelLoad()
+        if let selection {
+            workspace = selection
+            if selection.threadId != window?.threadId || selection.projectId != window?.projectId {
+                window = nil
+                cachedWindow = false
+            }
+        }
         let request = generation
         loading = true
-        if refreshShell || !offline { issue = nil }
+        issue = nil
         loadTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.generation == request { self.loading = false } }
             do {
-                try await self.read(using: session, id: active.id, request: request, refreshShell: refreshShell)
+                await self.checkpointWrite?.value
+                try self.check(request)
+                try await self.read(using: session, id: active.id, request: request,
+                                    refreshShell: refreshShell, resetHistory: resetHistory)
             } catch is CancellationError {
                 return
             } catch {
@@ -170,7 +219,8 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func read(using session: EnvironmentSession, id: UUID, request: UUID, refreshShell: Bool) async throws {
+    private func read(using session: EnvironmentSession, id: UUID, request: UUID, refreshShell: Bool,
+                      resetHistory: Bool) async throws {
         if restoreSelection {
             let saved = await cache.workspace(for: id)
             try check(request)
@@ -186,7 +236,12 @@ final class WorkspaceStore: ObservableObject {
         if !refreshShell, let workspace {
             await saveSelection(workspace, id: id, request: request)
             try check(request)
-            if offline { return }
+        }
+        if networkWasDown {
+            access = nil
+            offline = true
+            cachedWindow = window != nil
+            return
         }
         if refreshShell || access == nil {
             let result = try await session.shell()
@@ -202,16 +257,106 @@ final class WorkspaceStore: ObservableObject {
             await saveSelection(fresh, id: id, request: request)
             try check(request)
         }
-        guard let selected = thread else { return }
-        let result = try await session.thread(selected)
-        try check(request)
-        let fresh = ReadingWindow(snapshot: result.snapshot, position: window?.position ?? .bottom)
-        access = networkWasDown ? nil : result.access
-        window = fresh
-        cachedWindow = networkWasDown
-        offline = networkWasDown
-        do { try await cache.save(fresh, for: id) }
-        catch { if generation == request { saveFailed = true } }
+        guard let workspace else { return }
+        var timeline: ThreadTimeline?
+        if let selected = thread {
+            let result = try await session.thread(selected)
+            try check(request)
+            let saved = resetHistory ? nil : window?.restorationSlice
+            let projection = ThreadTimeline(snapshot: result.snapshot, restoring: saved)
+            timeline = projection
+            let fresh = ReadingWindow(timeline: projection, position: window?.position ?? .bottom)
+            access = networkWasDown ? nil : result.access
+            window = fresh
+            cachedWindow = networkWasDown
+            offline = networkWasDown
+            do { try await cache.save(fresh, for: id) }
+            catch { if generation == request { saveFailed = true } }
+            try check(request)
+        }
+        guard !networkWasDown else { return }
+        let source = LiveWorkspace(session: session, shell: workspace.snapshot, timeline: timeline)
+        live = source
+        livePhase = .connecting
+        liveTask = Task { [weak self] in
+            do {
+                try await source.run { [weak self] update in
+                    guard let self, self.generation == request, self.active?.id == id else { return }
+                    self.receive(update)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.generation == request else { return }
+                await self.failed(error as? T3Error ?? .liveProtocol, for: id)
+            }
+        }
+    }
+
+    private func receive(_ update: LiveUpdate) {
+        guard let previous = workspace else { return }
+        if let timeline = update.timeline {
+            guard timeline.threadId == previous.threadId,
+                  update.shell.thread(timeline.threadId)?.projectId == timeline.projectId else { return }
+        }
+        let disconnected = networkWasDown || update.phase == .reconnecting
+        let nextAccess = disconnected ? nil : update.access
+        if livePhase != update.phase { livePhase = update.phase }
+        if access != nextAccess { access = nextAccess }
+        if offline != disconnected { offline = disconnected }
+        let fetchingHistory = !disconnected && update.loadingHistory
+        if loadingHistory != fetchingHistory { loadingHistory = fetchingHistory }
+        if historyIssue != update.historyIssue { historyIssue = update.historyIssue }
+
+        let changedWindow = window?.windowID != update.timeline?.windowID
+        if changedWindow || disconnected {
+            historyTask?.cancel()
+            historyTask = nil
+        }
+        if previous.snapshot != update.shell || previous.threadId != update.timeline?.threadId {
+            workspace = CachedWorkspace(snapshot: update.shell, projectId: previous.projectId,
+                                        threadId: update.timeline?.threadId)
+            shellChanged = true
+        }
+        let changedBoundary = changedWindow || window?.historyCursor != update.timeline?.historyCursor
+        if let timeline = update.timeline {
+            if changedBoundary || window?.slice.sequence != timeline.sequence {
+                window = ReadingWindow(timeline: timeline, position: window?.position ?? .bottom)
+                windowChanged = true
+            }
+        } else if window != nil {
+            writeCheckpoint()
+            window = nil
+        }
+        let cached = disconnected && window != nil
+        if cachedWindow != cached { cachedWindow = cached }
+        if changedBoundary || disconnected {
+            writeCheckpoint()
+        } else if (shellChanged || windowChanged) && checkpointTimer == nil {
+            // 流式正文按帧更新，磁盘每个周期只提交最新投影和阅读位置。
+            checkpointTimer = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return }
+                self?.writeCheckpoint()
+            }
+        }
+    }
+
+    private var needsNewBoundary: Bool {
+        historyIssue == .historyBoundary || historyIssue == .threadMismatch
+    }
+
+    func loadEarlier(windowID: UUID, cursor: String?, automatic: Bool) {
+        guard let live, let window, window.windowID == windowID, window.historyCursor == cursor,
+              canLoadHistory, historyTask == nil, !automatic || historyIssue == nil else { return }
+        if needsNewBoundary {
+            load(refreshShell: false, resetHistory: true)
+            return
+        }
+        guard let cursor else { return }
+        historyTask = Task { [weak self] in
+            await live.loadEarlier(windowID: windowID, cursor: cursor, automatic: automatic)
+            if !Task.isCancelled { self?.historyTask = nil }
+        }
     }
 
     private func check(_ request: UUID) throws {
@@ -228,18 +373,45 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func updatePosition(_ next: ReadingPosition, threadId: ThreadID, fetchedAt: Date) {
-        guard let active, let window, window.threadId == threadId, window.fetchedAt == fetchedAt,
-              !changingConnection, next != window.position, next.pinned || next.anchor != nil else { return }
-        self.window?.position = next
+    private func writeCheckpoint() {
+        checkpointTimer?.cancel()
+        checkpointTimer = nil
+        guard let id = active?.id, shellChanged || windowChanged else { return }
+        let selection = shellChanged ? workspace : nil
+        let reading = windowChanged ? window : nil
+        shellChanged = false
+        windowChanged = false
         let request = generation
-        Task {
-            guard generation == request else { return }
-            await cache.record(next, for: window, connection: active.id)
+        let previous = checkpointWrite
+        checkpointWrite = Task { [weak self, cache] in
+            await previous?.value
+            var failed = false
+            if let selection {
+                do { try await cache.save(selection, for: id) }
+                catch { failed = true }
+            }
+            if let reading {
+                do { try await cache.save(reading, for: id) }
+                catch { failed = true }
+            }
+            if self?.generation == request { self?.saveFailed = failed }
+        }
+    }
+
+    func updatePosition(_ next: ReadingPosition, connection: UUID, windowID: UUID) {
+        guard active?.id == connection, let window, window.windowID == windowID,
+              !changingConnection, !suspended, next != window.position, next.valid(in: window.rows) == next else { return }
+        self.window?.position = next
+        guard !windowChanged else { return }
+        let previous = checkpointWrite
+        checkpointWrite = Task { [cache] in
+            await previous?.value
+            await cache.record(next, for: window, connection: connection)
         }
     }
 
     private func failed(_ error: T3Error, for id: UUID) async {
+        cancelLoad()
         issue = error
         cachedWindow = window != nil
         switch error {
@@ -253,7 +425,12 @@ final class WorkspaceStore: ObservableObject {
             window = nil
             cachedWindow = false
             if [.sessionRevoked, .sessionChanged, .readDenied, .environmentChanged].contains(error) {
-                await cache.discard(for: id)
+                let previous = checkpointWrite
+                checkpointWrite = Task { [cache] in
+                    await previous?.value
+                    await cache.discard(for: id)
+                }
+                await checkpointWrite?.value
             }
         case .threadMismatch, .threadUnavailable:
             window = nil
