@@ -171,9 +171,25 @@ xcrun simctl ui "$udid" appearance "$appearance"
 xcrun simctl ui "$udid" content_size large
 echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 
+sample_workspace_launch() {
+    # XCTest 在模拟器无法返回 spindump。只对当前模拟器的工作区单项采样一次。
+    local pid
+    until pid=$(pgrep -nf "/CoreSimulator/Devices/$udid/.*/T3CodeGo[.]app/T3CodeGo( |$)"); do
+        sleep 2
+    done
+    sleep 10
+    /usr/bin/sample "$pid" 15 50 -file "$logs/workspace-launch.log"
+}
+
 collect_candidate() {
+    if [[ -n "${launch_sampler:-}" ]]; then
+        kill "$launch_sampler" 2>/dev/null || true
+        wait "$launch_sampler" 2>/dev/null || true
+    fi
     if [[ -d "$logs/T3CodeGoUITests.xcresult" ]]; then
         xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
+    elif [[ "$#" -gt 0 ]]; then
+        return
     fi
     python3 scripts/verify-candidate.py "$lane" "$logs" "$focus"
 }
@@ -184,7 +200,11 @@ if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "$candidate" == true ]]; then
     # 任一用例中断时也先取回已经生成的截图，复验只选失败项。
-    trap 'if [[ -d "$logs/T3CodeGoUITests.xcresult" ]]; then collect_candidate; fi' EXIT
+    trap 'collect_candidate interrupted' EXIT
+    if [[ "${GITHUB_ACTIONS:-}" == true && "$lane" == ipad && "$focus" == testCandidateWorkspace ]]; then
+        sample_workspace_launch &
+        launch_sampler=$!
+    fi
     if [[ "$lane" == ipad || "$focus" == ui || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
         suites=(T3CodeGoUITests)
     elif [[ -n "$focus" ]]; then

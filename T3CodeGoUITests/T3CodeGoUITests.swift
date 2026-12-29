@@ -67,14 +67,18 @@ final class T3CodeGoUITests: XCTestCase {
         let device = pad ? "ipad" : "iphone"
         let app = XCUIApplication()
         app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
+        // 横屏工作区从第一帧就使用目标宽度，冷启动期间避免同时改变布局和查询控件。
+        defer { XCUIDevice.shared.orientation = .portrait }
+        if pad { XCUIDevice.shared.orientation = .landscapeLeft }
         app.launch()
         let input = app.textViews["composer.input"]
-        // 冷启动时 launch() 可在主线程空闲前返回。待工作区加载完再请求横屏。
         if pad {
             XCTAssertTrue(input.waitForExistence(timeout: 120), "工作区未完成首次加载")
+            print("M5_WORKSPACE ipad \(app.frame)")
+            XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        } else {
+            XCUIDevice.shared.orientation = .portrait
         }
-        defer { XCUIDevice.shared.orientation = .portrait }
-        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
         waitForTap(input)
         waitForTap(app.buttons["composer.interrupt"])
         waitForTap(app.buttons["composer.queue"])
@@ -105,7 +109,6 @@ final class T3CodeGoUITests: XCTestCase {
         waitForTap(done)
         done.tap()
         if pad {
-            XCTAssertGreaterThan(app.frame.width, app.frame.height)
             XCTAssertFalse(app.buttons["navigation.drawer"].exists)
             let thread = app.buttons["thread.t"]
             waitForTap(thread)
