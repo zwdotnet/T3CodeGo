@@ -8,6 +8,11 @@ on:
         type: choice
         default: all
         options: [all, device, simulators, iphone, ipad]
+      device_runner:
+        description: 设备构建机，输出架构固定为 arm64
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel]
       simulator_runner:
         description: 模拟器构建机
         type: choice
@@ -36,7 +41,7 @@ permissions:
 jobs:
   verify:
     name: iOS / ${{ matrix.lane }}
-    runs-on: ${{ matrix.lane == 'device' && 'macos-15' || inputs.simulator_runner || 'macos-15' }}
+    runs-on: ${{ matrix.lane == 'device' && (inputs.device_runner || 'macos-15') || inputs.simulator_runner || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
