@@ -184,7 +184,7 @@ if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "$candidate" == true ]]; then
     # 任一用例中断时也先取回已经生成的截图，复验只选失败项。
-    trap collect_candidate EXIT
+    trap 'if [[ -d "$logs/T3CodeGoUITests.xcresult" ]]; then collect_candidate; fi' EXIT
     if [[ "$lane" == ipad || "$focus" == ui || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
         suites=(T3CodeGoUITests)
     elif [[ -n "$focus" ]]; then
@@ -195,7 +195,8 @@ for suite in "${suites[@]}"; do
     selected="$suite"
     if [[ "$suite" == T3CodeGoUITests ]]; then
         if [[ "${CHAT_ONLY:-false}" == true ]]; then selected="$suite/T3CodeGoUITests/testChatPreview"; fi
-        printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"
+        # 候选任务每次使用干净的模拟器，首次启动时只在复制动作之后访问系统剪贴板。
+        if [[ "$candidate" != true ]]; then printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"; fi
     fi
     selections=(-only-testing:"$selected")
     if [[ "$candidate" == true ]]; then
