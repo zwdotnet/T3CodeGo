@@ -37,6 +37,32 @@ def check_logs(logs):
     print('M5_LOGS checked', len(counts), 'sensitive=0')
 
 
+def png_orientation(raw):
+    # XCUIScreen 会保留竖屏像素，在 PNG 的 eXIf 块中记录横屏方向。
+    offset = 8
+    while offset + 12 <= len(raw):
+        length, kind = struct.unpack_from('>I4s', raw, offset)
+        start = offset + 8
+        offset = start + length + 4
+        if kind != b'eXIf':
+            continue
+        tiff = raw[start:start + length]
+        order = {b'MM\x00*': '>', b'II*\x00': '<'}.get(tiff[:4])
+        if not order:
+            raise ValueError('PNG 的 EXIF 字节序无效')
+        directory, = struct.unpack_from(order + 'I', tiff, 4)
+        count, = struct.unpack_from(order + 'H', tiff, directory)
+        for index in range(count):
+            entry = directory + 2 + 12 * index
+            tag, field, size, value = struct.unpack_from(order + 'HHIH', tiff, entry)
+            if tag == 0x0112:
+                if field != 3 or size != 1 or value not in range(1, 9):
+                    raise ValueError('PNG 的 EXIF 方向无效')
+                return value
+        break
+    return 1
+
+
 def collect_png(lane, logs, focus):
     required = {f'{lane}-{scene}' for method, scenes in CAPTURES[lane].items()
                 if focus in ('', 'ui', method) for scene in scenes}
@@ -57,10 +83,14 @@ def collect_png(lane, logs, focus):
             if name in found or not raw.startswith(b'\x89PNG\r\n\x1a\n') or raw[12:16] != b'IHDR':
                 raise SystemExit(f'截图重复或格式错误 {name}')
             width, height = struct.unpack('>II', raw[16:24])
+            orientation = png_orientation(raw)
+            if orientation in (5, 6, 7, 8):
+                width, height = height, width
             if not min(width, height) or (width > height) != (lane == 'ipad'):
                 raise SystemExit(f'截图方向异常 {name} {width}x{height}')
             shutil.copyfile(image, output / (name + '.png'))
-            found[name] = dict(width=width, height=height, sha256=hashlib.sha256(raw).hexdigest())
+            found[name] = dict(width=width, height=height, orientation=orientation,
+                               sha256=hashlib.sha256(raw).hexdigest())
             print('M5_SCREENSHOT', name, width, height)
     (logs / 'screenshots.json').write_text(json.dumps(found, indent=2, sort_keys=True))
     missing = required.difference(found)
@@ -71,6 +101,6 @@ def collect_png(lane, logs, focus):
 if __name__ == '__main__':
     lane, folder, focus = sys.argv[1:]
     logs = Path(folder)
+    check_logs(logs)
     if lane != 'device':
         collect_png(lane, logs, focus)
-    check_logs(logs)

@@ -62,15 +62,19 @@ final class T3CodeGoUITests: XCTestCase {
 
     @MainActor
     func testCandidateWorkspace() {
-        executionTimeAllowance = 300
         let pad = UIDevice.current.userInterfaceIdiom == .pad
+        executionTimeAllowance = pad ? 420 : 300
         let device = pad ? "ipad" : "iphone"
         let app = XCUIApplication()
         app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
         app.launch()
+        let input = app.textViews["composer.input"]
+        // 冷启动时 launch() 可在主线程空闲前返回。待工作区加载完再请求横屏。
+        if pad {
+            XCTAssertTrue(input.waitForExistence(timeout: 120), "工作区未完成首次加载")
+        }
         defer { XCUIDevice.shared.orientation = .portrait }
         XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
-        let input = app.textViews["composer.input"]
         waitForTap(input)
         waitForTap(app.buttons["composer.interrupt"])
         waitForTap(app.buttons["composer.queue"])
@@ -110,15 +114,15 @@ final class T3CodeGoUITests: XCTestCase {
             let initial = input.frame.height
             input.tap()
             let keyboard = app.keyboards.firstMatch
-            XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 30))
             input.typeText("\na\nb\nc\nd\ne\nf\ng")
             let expanded = input.frame.height
             print("M5_INPUT ipad initial=\(initial) expanded=\(expanded) editorBottom=\(input.frame.maxY) keyboardTop=\(keyboard.frame.minY)")
+            capture("ipad-keyboard")
             XCTAssertGreaterThanOrEqual(initial, 36)
             XCTAssertLessThan(initial, expanded)
             XCTAssertEqual(expanded, 132, accuracy: 0.5)
             XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY)
-            capture("ipad-keyboard")
         } else {
             let queue = app.buttons["interactions.queue"]
             waitForTap(queue)
