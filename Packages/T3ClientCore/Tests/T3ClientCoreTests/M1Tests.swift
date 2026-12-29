@@ -209,7 +209,9 @@ final class M1Tests: XCTestCase {
 struct TestProofs: ProofProvider {
     func makeKey() -> Data { Data(UUID().uuidString.utf8) }
     func sign(method: String, url: URL, key: Data, accessToken: String?) throws -> String {
-        guard !key.isEmpty, method == "POST" ? accessToken == nil : accessToken != nil else { throw T3Error.proofRejected }
+        // 兑换时不绑定旧令牌，签发 WS 票据的 POST 则和受保护的 GET 一样须绑定会话。
+        let exchange = method == "POST" && url.path.hasSuffix("/oauth/token")
+        guard !key.isEmpty, exchange == (accessToken == nil) else { throw T3Error.proofRejected }
         return UUID().uuidString
     }
 }

@@ -44,12 +44,18 @@ if [[ "$lane" == device ]]; then
     expected='(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,})'
     if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
         configs=(release)
-        package_test+=(--filter M3Tests)
-        expected='([3-9]|[1-9][0-9]+)'
+        if [[ -n "${DELIVERY_CASE:-}" ]]; then
+            [[ "$DELIVERY_CASE" =~ ^test[A-Za-z0-9_]+$ ]]
+            package_test+=(--filter "M3Tests/$DELIVERY_CASE$")
+            expected=1
+        else
+            package_test+=(--filter M3Tests)
+            expected='([3-9]|[1-9][0-9]+)'
+        fi
     fi
     for config in "${configs[@]}"; do
         logged "spm-$config" "${package_test[@]}" --configuration "$config"
-        grep -Eq "Executed $expected tests, with 0 failures" "$logs/spm-$config.log"
+        grep -Eq "Executed $expected tests?, with 0 failures" "$logs/spm-$config.log"
         if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
     done
     for config in Debug Release; do
