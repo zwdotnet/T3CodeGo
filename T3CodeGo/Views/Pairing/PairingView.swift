@@ -107,6 +107,13 @@ struct PairingView: View {
             }
         }
         .navigationViewStyle(.stack)
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            if SimulatorCapture.requested == .pairing, link == nil {
+                inspect(SimulatorCapture.sampleLink())
+            }
+        }
+        #endif
         .interactiveDismissDisabled(authorizing)
         .fullScreenCover(isPresented: $showingScanner) {
             ScannerView { result in

@@ -60,7 +60,9 @@ struct InteractionPanel: View {
                     .accessibilityLabel("核对最新状态").accessibilityIdentifier("interactions.refresh")
                     .disabled(!store.connected || store.checking)
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.accessibilityIdentifier("interactions.done")
+                }
             }
             .alert(item: $cancelling) { item in
                 Alert(title: Text("撤回这条排队消息？"), message: Text(verbatim: String((item.text ?? "").prefix(100))),

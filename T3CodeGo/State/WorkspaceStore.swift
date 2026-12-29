@@ -27,8 +27,8 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var loadingHistory = false
     @Published private(set) var historyIssue: T3Error?
 
-    let service = T3Service()
-    let composer = ComposerStore()
+    let service: T3Service
+    let composer: ComposerStore
     let interactions = InteractionStore()
     private let vault = KeychainCredentialVault()
     private let connections: ConnectionStorage
@@ -60,10 +60,25 @@ final class WorkspaceStore: ObservableObject {
         return workspace.snapshot.projects.first { $0.id == workspace.projectId }
     }
 
-    init(database: LocalCacheDatabase) {
-        connections = ConnectionStorage(vault: vault, database: database)
+    init(database: LocalCacheDatabase, service: T3Service = T3Service(), delivery: DeliveryStore = DeliveryStore(),
+         directory: URL? = nil) {
+        self.service = service
+        composer = ComposerStore(storage: delivery)
+        connections = ConnectionStorage(vault: vault, database: database, directory: directory)
         cache = ReadingCache(database: database)
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func showCapture(_ profile: ConnectionProfile?, update: LiveUpdate?) {
+        started = true
+        guard let profile, let update, let timeline = update.timeline else { return }
+        directory = ConnectionDirectory(profiles: [profile], selected: profile.id)
+        workspace = CachedWorkspace(snapshot: update.shell, projectId: timeline.projectId, threadId: timeline.threadId)
+        let isolated = EnvironmentSession(profile: profile, vault: vault, service: service)
+        live = LiveWorkspace(session: isolated, shell: update.shell, timeline: timeline)
+        receive(update)
+    }
+    #endif
 
     func start() async {
         guard !started else { return }

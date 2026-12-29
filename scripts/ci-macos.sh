@@ -7,6 +7,20 @@ case "$lane" in
     *) echo '用法: bash scripts/ci-macos.sh device|iphone|ipad' >&2; exit 2 ;;
 esac
 
+candidate=${CANDIDATE_ONLY:-false}
+focus=${CANDIDATE_CASE:-}
+if [[ "$candidate" == true ]]; then
+    if [[ "${CHAT_ONLY:-false}" == true || "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then
+        echo 'M5 定点验证须单独选择' >&2
+        exit 2
+    fi
+    case "$lane:$focus" in
+        *:|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:test*|ipad:test*) ;;
+        *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
+    esac
+    if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
+fi
+
 mkdir -p build/evidence
 work=$(mktemp -d "$PWD/build/$lane.XXXXXXXX")
 logs=$(mktemp -d "$PWD/build/evidence/$lane.XXXXXXXX")
@@ -42,7 +56,18 @@ if [[ "$lane" == device ]]; then
     configs=(debug release)
     package_test=(swift test --package-path Packages/T3ClientCore -Xswiftc -warnings-as-errors)
     expected='(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,})'
-    if [[ "${INTERACTION_ONLY:-false}" == true ]]; then
+    if [[ "$candidate" == true ]]; then
+        configs=(release)
+        if [[ "$focus" == build ]]; then
+            configs=(skip)
+        elif [[ -n "$focus" ]]; then
+            package_test+=(--filter "M5Tests/$focus$")
+            expected=1
+        else
+            package_test+=(--filter M5Tests)
+            expected=4
+        fi
+    elif [[ "${INTERACTION_ONLY:-false}" == true ]]; then
         configs=(release)
         package_test+=(--filter M4Tests)
         expected=5
@@ -58,6 +83,7 @@ if [[ "$lane" == device ]]; then
         fi
     fi
     for config in "${configs[@]}"; do
+        if [[ "$config" == skip ]]; then continue; fi
         logged "spm-$config" "${package_test[@]}" --configuration "$config"
         grep -Eq "Executed $expected tests?, with 0 failures" "$logs/spm-$config.log"
         if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
@@ -92,9 +118,10 @@ with zipfile.ZipFile(ipa) as archive:
     files = archive.namelist()
     prefix = 'Payload/T3CodeGo.app/'
     assert prefix + 'T3CodeGo' in files and prefix + 'Assets.car' in files
+    assert b'T3GO_CAPTURE_SCENE' not in archive.read(prefix + 'T3CodeGo')
+    assert not any(Path(f).name.startswith('v2-') and f.endswith('.json') for f in files)
     assert not any('_CodeSignature/' in f or '.xctest/' in f or
-                   f.lower().endswith(('.mobileprovision', '.js', '.wasm', '.onnx', 'v2-send-command.json',
-                                       'v2-thread-bounded-snapshot.json', 'dispatch-text.json',
+                   f.lower().endswith(('.mobileprovision', '.js', '.wasm', '.onnx', 'current-v2.json', 'dispatch-text.json',
                                        'subscribe-thread.json')) for f in files)
     info = plistlib.loads(archive.read(prefix + 'Info.plist'))
     assert info['CFBundleIdentifier'] == 'dev.t3codego.app'
@@ -110,6 +137,7 @@ PY
     cp "$work/$name" build/
     (cd build && shasum -a 256 "$name" | tee "$name.sha256" && shasum -a 256 -c "$name.sha256")
     cp "build/$name.sha256" "$logs/"
+    if [[ "$candidate" == true ]]; then python3 scripts/verify-candidate.py "$lane" "$logs" "$focus"; fi
     exit 0
 fi
 
@@ -132,6 +160,9 @@ device = next((d for d in choices if d['name'] == preferred), choices[0])
 print(device['udid'], device['name'], runtime)
 PY
 udid=$(cut -d ' ' -f 1 "$logs/simulator.log")
+if [[ "$candidate" == true && "$lane" == ipad ]]; then
+    defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+fi
 xcrun simctl bootstatus "$udid" -b
 xcodebuild "${project[@]}" -showdestinations > "$logs/destinations.log" 2>&1
 appearance=light
@@ -140,10 +171,26 @@ xcrun simctl ui "$udid" appearance "$appearance"
 xcrun simctl ui "$udid" content_size large
 echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 
+collect_candidate() {
+    if [[ -d "$logs/T3CodeGoUITests.xcresult" ]]; then
+        xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
+    fi
+    python3 scripts/verify-candidate.py "$lane" "$logs" "$focus"
+}
+
 suites=(T3CodeGoTests T3CodeGoUITests)
 if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
+if [[ "$candidate" == true ]]; then
+    # 任一用例中断时也先取回已经生成的截图，复验只选失败项。
+    trap collect_candidate EXIT
+    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
+        suites=(T3CodeGoUITests)
+    elif [[ -n "$focus" ]]; then
+        suites=(T3CodeGoTests)
+    fi
+fi
 for suite in "${suites[@]}"; do
     selected="$suite"
     if [[ "$suite" == T3CodeGoUITests ]]; then
@@ -151,7 +198,24 @@ for suite in "${suites[@]}"; do
         printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"
     fi
     selections=(-only-testing:"$selected")
-    if [[ "${INTERACTION_ONLY:-false}" == true ]]; then
+    if [[ "$candidate" == true ]]; then
+        if [[ "$focus" == test* ]]; then
+            selected="single-$focus"
+            group=CandidateStorageTests
+            if [[ "$suite" == T3CodeGoUITests ]]; then group=T3CodeGoUITests; fi
+            selections=(-only-testing:"$suite/$group/$focus")
+        elif [[ "$suite" == T3CodeGoTests ]]; then
+            selected=candidate-storage
+            selections=(-only-testing:T3CodeGoTests/CandidateStorageTests)
+        else
+            selected="candidate-ui-$lane"
+            selections=(-only-testing:T3CodeGoUITests/T3CodeGoUITests/testChatPreview
+                        -only-testing:T3CodeGoUITests/T3CodeGoUITests/testCandidateWorkspace)
+            if [[ "$lane" == iphone ]]; then
+                selections+=(-only-testing:T3CodeGoUITests/T3CodeGoUITests/testCandidatePairingAndOffline)
+            fi
+        fi
+    elif [[ "${INTERACTION_ONLY:-false}" == true ]]; then
         selected="interactions"
         selections=(-only-testing:T3CodeGoTests/InteractionTests)
     elif [[ "${DELIVERY_ONLY:-false}" == true ]]; then
@@ -174,11 +238,15 @@ import sys
 from textwrap import dedent
 
 summary = json.loads(Path(sys.argv[1]).read_text())
-expected = {'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
-            'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3}[sys.argv[2]]
+selection = sys.argv[2]
+expected = 1 if selection.startswith('single-') else {
+    'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
+    'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3,
+    'candidate-storage': 4, 'candidate-ui-iphone': 3, 'candidate-ui-ipad': 2
+}[selection]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
-if sys.argv[2].startswith('T3CodeGoUITests'):
+if selection.startswith(('T3CodeGoUITests', 'candidate-ui-')) or selection == 'single-testChatPreview':
     copied = subprocess.check_output(['xcrun', 'simctl', 'pbpaste', sys.argv[3]], text=True)
     preview = Path('T3CodeGo/Views/Chat/PreviewConversation.swift').read_text(encoding='utf-8')
     snippet = dedent(preview.split('```swift\n', 1)[1].split('```', 1)[0]).rstrip('\n')
@@ -187,14 +255,21 @@ if sys.argv[2].startswith('T3CodeGoUITests'):
 PY
 done
 
+if [[ "$candidate" == true ]]; then
+    trap - EXIT
+    collect_candidate
+    if [[ ! -d "$logs/screenshots" || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
+fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
     grep -F "M3_INPUT $lane " "$logs/T3CodeGoTests.log"
     exit 0
 fi
 
-xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
-python3 - "$lane" "$logs" "${CHAT_ONLY:-false}" <<'PY'
+if [[ "$candidate" != true ]]; then
+    xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
+fi
+python3 - "$lane" "$logs" "${CHAT_ONLY:-false}" "$candidate" <<'PY'
 import math
 from pathlib import Path
 import re
@@ -203,7 +278,7 @@ import sys
 lane, logs = sys.argv[1], Path(sys.argv[2])
 text = (logs / 'T3CodeGoUITests.log').read_text()
 assert 'T04_DEVICE ' + lane in text, 'Simulator idiom mismatch or missing device log'
-required = 2 if sys.argv[3] == 'true' else 3
+required = 2 if 'true' in sys.argv[3:] else 3
 assert len(list((logs / 'screenshots').rglob('*.png'))) >= required, 'Missing UI attachments'
 if lane == 'iphone':
     for prefix in ('', 'LONG_CHAT_'):

@@ -2,15 +2,15 @@ import Foundation
 import XCTest
 @testable import T3ClientCore
 
-final class M2RegressionTests: XCTestCase {
-    private typealias Object = [String: Any]
+struct HistoryFixture {
+    typealias Object = [String: Any]
 
-    private func decode<T: Decodable>(_ value: Object) throws -> T {
+    func decode<T: Decodable>(_ value: Object) throws -> T {
         let data = try JSONSerialization.data(withJSONObject: value)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func row(_ number: Int) -> Object {
+    func row(_ number: Int) -> Object {
         let item: Object = ["id": "i\(number)", "threadId": "t", "type": "assistant_message",
                             "messageId": "m\(number)", "ordinal": number, "text": "fixture-\(number)",
                             "runId": NSNull(), "streaming": false]
@@ -18,14 +18,14 @@ final class M2RegressionTests: XCTestCase {
                 "sourceItemId": "i\(number)", "item": item]
     }
 
-    private func snapshot(_ range: ClosedRange<Int>, sequence: Int = 700) throws -> ThreadBoundedSnapshot {
+    func snapshot(_ range: ClosedRange<Int>, sequence: Int = 700) throws -> ThreadBoundedSnapshot {
         let projection: Object = ["thread": ["id": "t", "projectId": "p", "title": "Fixture"],
                                   "messages": [], "visibleTurnItems": range.map(row)]
         return try decode(["snapshotSequence": sequence, "projection": projection, "hasMoreHistory": true,
                            "historyCursor": "before-\(range.lowerBound)", "latestLocalTurnOrdinal": range.upperBound])
     }
 
-    private func prepend(_ range: ClosedRange<Int>, to timeline: inout ThreadTimeline) throws {
+    func prepend(_ range: ClosedRange<Int>, to timeline: inout ThreadTimeline) throws {
         let request = try XCTUnwrap(timeline.nextPage)
         let page: ThreadHistoryPage = try decode([
             "snapshotSequence": 999, "items": range.map(row), "hasMoreHistory": range.lowerBound > 1,
@@ -33,52 +33,57 @@ final class M2RegressionTests: XCTestCase {
         ])
         XCTAssertTrue(try timeline.prepend(page, for: request))
     }
+}
+
+final class M2RegressionTests: XCTestCase {
+    private typealias Object = HistoryFixture.Object
+    private let history = HistoryFixture()
 
     func testRepositoryIdentitySupplementDoesNotReplaceShellOrAdvanceReplay() throws {
         let project = ["id": "p", "title": "Fixture", "workspaceRoot": "/fixture"]
         let thread = ["id": "t", "projectId": "p", "title": "Thread", "status": "idle",
                       "updatedAt": "2026-12-29T00:00:00Z"]
-        let original: ShellSnapshot = try decode(["snapshotSequence": 3, "projects": [project],
+        let original: ShellSnapshot = try history.decode(["snapshotSequence": 3, "projects": [project],
                                                   "threads": [thread], "archivedThreads": []])
         var shell = original
         let empty: Object = ["snapshotSequence": 8, "projects": [project], "threads": [], "archivedThreads": []]
-        try shell.apply(decode(["kind": "snapshot", "resolvedRepositoryIdentityRoots": ["/fixture"], "snapshot": empty]))
+        try shell.apply(history.decode(["kind": "snapshot", "resolvedRepositoryIdentityRoots": ["/fixture"], "snapshot": empty]))
         XCTAssertEqual(shell, original)
-        try shell.apply(decode(["kind": "cursor", "sequence": 5]))
+        try shell.apply(history.decode(["kind": "cursor", "sequence": 5]))
         XCTAssertEqual(shell.snapshotSequence, 5)
-        try shell.apply(decode(["kind": "snapshot", "snapshot": empty]))
+        try shell.apply(history.decode(["kind": "snapshot", "snapshot": empty]))
         XCTAssertTrue(shell.threads.isEmpty)
         XCTAssertEqual(shell.snapshotSequence, 8)
     }
 
     func testRefreshRestoresVerifiedSliceAndContinuesBeforeItsFirstRow() throws {
-        let latest = try snapshot(211...220)
+        let latest = try history.snapshot(211...220)
         var timeline = ThreadTimeline(snapshot: latest)
         for first in [171, 131, 91, 51, 11] {
-            try prepend(first...(first + 39), to: &timeline)
+            try history.prepend(first...(first + 39), to: &timeline)
         }
         let saved = timeline.slice(limit: 200)
         var restored = ThreadTimeline(snapshot: latest, restoring: saved)
         XCTAssertEqual(restored.rows.count, 170)
         XCTAssertEqual(restored.historyCursor, "before-51")
         XCTAssertTrue(restored.rows.contains { $0.id == "1:ti80" })
-        try prepend(11...50, to: &restored)
-        try prepend(1...10, to: &restored)
+        try history.prepend(11...50, to: &restored)
+        try history.prepend(1...10, to: &restored)
         XCTAssertEqual(restored.rows.compactMap { $0.messageId?.rawValue }, (1...220).map { "m\($0)" })
         XCTAssertEqual(restored.sequence, 700)
-        let changed = ThreadTimeline(snapshot: try snapshot(211...220, sequence: 701), restoring: saved)
+        let changed = ThreadTimeline(snapshot: try history.snapshot(211...220, sequence: 701), restoring: saved)
         XCTAssertEqual(changed.rows.count, 10)
     }
 
     func testDelayedPagePlacesRunlessMessageAtItsActualPositionAndKeepsLiveText() throws {
-        var timeline = ThreadTimeline(snapshot: try snapshot(3...4))
+        var timeline = ThreadTimeline(snapshot: try history.snapshot(3...4))
         let request = try XCTUnwrap(timeline.nextPage)
         let message: Object = ["threadId": "t", "id": "m2", "runId": NSNull(), "role": "assistant",
                                "text": "live", "streaming": true]
-        try timeline.apply(decode(["kind": "event", "sequence": 710,
+        try timeline.apply(history.decode(["kind": "event", "sequence": 710,
                                    "event": ["type": "message.updated", "threadId": "t", "payload": message]]))
-        let page: ThreadHistoryPage = try decode(["snapshotSequence": 700, "items": [row(1), row(2), row(2), row(3)],
-                                                  "hasMoreHistory": false, "nextCursor": NSNull()])
+        let page: ThreadHistoryPage = try history.decode(["snapshotSequence": 700, "items": [1, 2, 2, 3].map(history.row),
+                                                          "hasMoreHistory": false, "nextCursor": NSNull()])
         XCTAssertTrue(try timeline.prepend(page, for: request))
         XCTAssertEqual(timeline.rows.map(\.id), ["1:ti1", "1:ti2", "1:ti3", "1:ti4"])
         let second = try XCTUnwrap(timeline.rows.first { $0.messageId?.rawValue == "m2" })

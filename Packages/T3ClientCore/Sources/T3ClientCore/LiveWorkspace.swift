@@ -206,11 +206,15 @@ public actor LiveWorkspace {
             return
         case .pong: awaitingPong = false; return
         case .receipt(let id, let response):
-            if case .failure(.operateDenied) = response, let access {
-                self.access = SessionAccess(canOperate: false, kind: access.kind)
-                queuePublication()
+            if case .failure(let error) = response {
+                if error == .operateDenied, let access {
+                    observe(SessionAccess(canOperate: false, kind: access.kind))
+                } else {
+                    revokeIfNeeded(error, epoch)
+                }
             }
             finish(id, with: response)
+            if let terminalError { throw terminalError }
             return
         case .exit(_, let error): throw error ?? T3Error.network
         case .shell(let id, let values):
@@ -225,7 +229,7 @@ public actor LiveWorkspace {
                     let fresh = try await session.shell()
                     try Task.checkCancellation()
                     next = fresh.snapshot
-                    access = fresh.access
+                    observe(fresh.access)
                     replaceShell = true
                 } else {
                     try next.apply(value)

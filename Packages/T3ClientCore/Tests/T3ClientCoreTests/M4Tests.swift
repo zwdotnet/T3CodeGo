@@ -222,7 +222,7 @@ final class M4Tests: XCTestCase {
     }
 }
 
-private actor InteractionHost: HTTPTransport {
+actor InteractionHost: HTTPTransport {
     let base = TestHost()
     private var changed = false
     private(set) var details = 0

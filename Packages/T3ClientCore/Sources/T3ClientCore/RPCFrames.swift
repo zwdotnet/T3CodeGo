@@ -63,11 +63,34 @@ enum RPCFrame: Decodable, Sendable {
     private enum Keys: CodingKey { case _tag, requestId, values, exit, value, sequence }
     private struct Exit: Decodable {
         struct Cause: Decodable {
-            struct Problem: Decodable { let reason: String? }
+            struct Problem: Decodable {
+                let _tag: String?
+                let reason: String?
+                let requiredScope: String?
+                let requiredPermission: String?
+            }
             let error: Problem?
         }
         let _tag: String
         let cause: [Cause]?
+
+        func denial(legacy: T3Error) -> T3Error? {
+            var denial: T3Error?
+            for entry in cause ?? [] {
+                guard let problem = entry.error else { continue }
+                if problem._tag == "EnvironmentAuthorizationError" {
+                    // 新服务端会同时发出细分权限和供老客户端使用的父级 scope。
+                    switch problem.requiredPermission ?? problem.requiredScope {
+                    case "orchestration:read": return .readDenied
+                    case "orchestration:operate": denial = .operateDenied
+                    default: break
+                    }
+                } else if problem.reason == "scope_not_granted" {
+                    denial = legacy
+                }
+            }
+            return denial
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -84,14 +107,13 @@ enum RPCFrame: Decodable, Sendable {
             guard let stream = requests.stream(for: id) else { self = .retired; return }
             if tag == "Exit" {
                 let exit = try fields.decode(Exit.self, forKey: .exit)
-                let denied = exit.cause?.contains { $0.error?.reason == "scope_not_granted" } == true
                 if case .command(let command) = stream {
                     switch exit._tag {
                     case "Success":
                         let body = try fields.nestedContainer(keyedBy: Keys.self, forKey: .exit)
                         let value = try body.nestedContainer(keyedBy: Keys.self, forKey: .value)
                         self = .receipt(command, .success(try value.decode(UInt64.self, forKey: .sequence)))
-                    case "Failure": self = .receipt(command, .failure(denied ? .operateDenied : .commandRejected))
+                    case "Failure": self = .receipt(command, .failure(exit.denial(legacy: .operateDenied) ?? .commandRejected))
                     default: throw T3Error.liveProtocol
                     }
                     return
@@ -99,7 +121,7 @@ enum RPCFrame: Decodable, Sendable {
                 switch exit._tag {
                 case "Success": self = .exit(stream, nil)
                 case "Failure":
-                    self = .exit(stream, denied ? .readDenied : .liveProtocol)
+                    self = .exit(stream, exit.denial(legacy: .readDenied) ?? .liveProtocol)
                 default: throw T3Error.liveProtocol
                 }
             } else if stream == .shell {

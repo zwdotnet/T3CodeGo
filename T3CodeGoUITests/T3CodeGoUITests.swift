@@ -32,6 +32,115 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidatePairingAndOffline() {
+        executionTimeAllowance = 240
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "pairing"
+        app.launch()
+        let pair = app.buttons["home.pair"]
+        waitForTap(pair)
+        pair.tap()
+        let confirm = app.buttons["pair.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 8))
+        if !confirm.isHittable { app.swipeUp() }
+        waitForTap(confirm)
+        XCTAssertFalse(app.secureTextFields["pair.link"].exists)
+        capture("iphone-pairing")
+
+        app.terminate()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "offline"
+        app.launch()
+        let verify = app.buttons["composer.verify"]
+        XCTAssertTrue(verify.waitForExistence(timeout: 12))
+        XCTAssertFalse(verify.isEnabled)
+        let send = app.buttons["composer.send"]
+        XCTAssertTrue(send.exists)
+        XCTAssertFalse(send.isEnabled)
+        waitForTap(app.textViews["composer.input"])
+        capture("iphone-offline")
+    }
+
+    @MainActor
+    func testCandidateWorkspace() {
+        executionTimeAllowance = 300
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
+        app.launch()
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let input = app.textViews["composer.input"]
+        waitForTap(input)
+        waitForTap(app.buttons["composer.interrupt"])
+        waitForTap(app.buttons["composer.queue"])
+        let process = app.buttons["chat.process.1:ttool"]
+        waitForTap(process)
+        process.tap()
+        XCTAssertTrue(app.staticTexts["swift build"].waitForExistence(timeout: 6))
+        waitForTap(app.buttons["chat.code.copy"])
+        capture(device + "-streaming")
+
+        let requests = app.buttons["interactions.requests"]
+        waitForTap(requests)
+        requests.tap()
+        waitForTap(app.buttons["approval.check.accept"])
+        waitForTap(app.buttons["approval.check.decline"])
+        capture(device + "-approval")
+        if !pad {
+            let option = app.buttons["question.ask.size.0"]
+            if !option.isHittable { app.swipeUp() }
+            waitForTap(option)
+            option.tap()
+            let submit = app.buttons["question.submit.ask"]
+            if !submit.isHittable { app.swipeUp() }
+            waitForTap(submit)
+            capture("iphone-question")
+        }
+        let done = app.buttons["interactions.done"]
+        waitForTap(done)
+        done.tap()
+        if pad {
+            XCTAssertGreaterThan(app.frame.width, app.frame.height)
+            XCTAssertFalse(app.buttons["navigation.drawer"].exists)
+            let thread = app.buttons["thread.t"]
+            waitForTap(thread)
+            XCTAssertLessThan(thread.frame.maxX, input.frame.minX)
+            waitForTap(input)
+            let initial = input.frame.height
+            input.tap()
+            let keyboard = app.keyboards.firstMatch
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+            input.typeText("\na\nb\nc\nd\ne\nf\ng")
+            let expanded = input.frame.height
+            print("M5_INPUT ipad initial=\(initial) expanded=\(expanded) editorBottom=\(input.frame.maxY) keyboardTop=\(keyboard.frame.minY)")
+            XCTAssertGreaterThanOrEqual(initial, 36)
+            XCTAssertLessThan(initial, expanded)
+            XCTAssertEqual(expanded, 132, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY)
+            capture("ipad-keyboard")
+        } else {
+            let queue = app.buttons["interactions.queue"]
+            waitForTap(queue)
+            queue.tap()
+            let edit = app.buttons["queue.edit.queued"]
+            waitForTap(edit)
+            waitForTap(app.buttons["queue.cancel.queued"])
+            edit.tap()
+            waitForTap(app.textViews["queue.input.queued"])
+            XCTAssertTrue(app.buttons["queue.save.queued"].exists)
+            capture("iphone-queue-edit")
+            done.tap()
+            let drawer = app.buttons["navigation.drawer"]
+            waitForTap(drawer)
+            drawer.tap()
+            waitForTap(app.buttons["project.p"])
+            waitForTap(app.buttons["thread.t"])
+            capture("iphone-projects")
+        }
+    }
+
+    @MainActor
     func testChatPreview() {
         // Intel 模拟器首次启动较慢，单独给长对话的交互和位置测量留出时间。
         executionTimeAllowance = 420
@@ -158,6 +267,7 @@ final class T3CodeGoUITests: XCTestCase {
             print("\(metric) before=\(before) after=\(after) delta=\(after - before) bodyDelta=\(bodyAfter - bodyBefore) bodyBefore=\(bodyBefore) bodyAfter=\(bodyAfter)")
             XCTAssertEqual(after, before)
             XCTAssertEqual(bodyAfter, bodyBefore)
+            if expanding && prefix.isEmpty { capture("iphone-expanded") }
         }
     }
 

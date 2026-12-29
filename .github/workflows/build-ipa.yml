@@ -34,6 +34,14 @@ on:
         description: M4 排队和答复定点验证，all 范围只打包设备 IPA 并运行 iPhone 宿主用例
         type: boolean
         default: false
+      candidate_only:
+        description: M5 候选包，定点检查契约、升级恢复和两种模拟器截图
+        type: boolean
+        default: false
+      candidate_case:
+        description: M5 失败项复验，单任务可选 build、storage、ui 或单个测试方法名
+        type: string
+        default: ''
   pull_request:
     branches: [main]
   push:
@@ -83,6 +91,8 @@ jobs:
           DELIVERY_ONLY: ${{ inputs.delivery_only }}
           DELIVERY_CASE: ${{ inputs.delivery_case }}
           INTERACTION_ONLY: ${{ inputs.interaction_only }}
+          CANDIDATE_ONLY: ${{ inputs.candidate_only }}
+          CANDIDATE_CASE: ${{ inputs.candidate_case }}
         run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
 
       - name: Save build and test evidence
@@ -93,6 +103,15 @@ jobs:
           path: build/evidence/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Save named candidate screenshots
+        if: always() && inputs.candidate_only && matrix.lane != 'device'
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3CodeGo-${{ matrix.lane }}-screenshots
+          path: build/screenshots/*.png
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Save unsigned device IPA
         if: matrix.lane == 'device' && success()

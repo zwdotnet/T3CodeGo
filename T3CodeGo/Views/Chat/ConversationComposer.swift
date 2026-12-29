@@ -170,6 +170,7 @@ struct MessageEditor: UIViewRepresentable {
     func makeEditor(coordinator: Coordinator) -> Editor {
         let view = Editor()
         view.delegate = coordinator
+        view.accessibilityIdentifier = "composer.input"
         view.accessibilityLabel = "消息内容"
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true

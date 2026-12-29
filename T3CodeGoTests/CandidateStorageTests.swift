@@ -1,0 +1,182 @@
+import AgentAppCore
+import Foundation
+import SQLite3
+import XCTest
+@testable import T3ClientCore
+
+final class CandidateStorageTests: XCTestCase {
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var cacheFile: URL { directory.appendingPathComponent("cache.sqlite3") }
+    private let history = HistoryFixture()
+    private let connection = UUID()
+
+    override func setUp() {
+        super.setUp()
+        HostIdentity.configure()
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: directory)
+        super.tearDown()
+    }
+
+    private func count(_ sql: String, in db: LocalSQLite) throws -> Int64 {
+        var value: Int64?
+        try db.query(sql) { value = sqlite3_column_int64($0, 0) }
+        return try XCTUnwrap(value)
+    }
+
+    func testMigrationRollsBackRepairsPartialColumnsAndRefusesNewerCache() throws {
+        // 人工还原旧格式，在第三次 ALTER 时制造失败。构建 1–3 已使用 v2。
+        _ = try CacheStartup.open(at: cacheFile)
+        let db = try LocalSQLite(file: cacheFile)
+        try db.query("INSERT INTO session_ui_state (server_id, session_id, oldest_cursor) VALUES ('s', 't', 'old')")
+        try db.query("ALTER TABLE session_ui_state DROP COLUMN boundary_first_message_id")
+        try db.query("ALTER TABLE session_ui_state DROP COLUMN boundary_verified")
+        try db.query("ALTER TABLE bookmarked_messages DROP COLUMN history_row_id")
+        try db.query("ALTER TABLE bookmarked_messages RENAME TO unavailable")
+        try db.query("PRAGMA user_version = 1")
+        XCTAssertThrowsError(try CacheStartup.open(at: cacheFile)) { XCTAssertEqual($0 as? T3Error, .storage) }
+        XCTAssertEqual(try db.userVersion, 1)
+        let boundaries = "SELECT count(*) FROM pragma_table_info('session_ui_state') WHERE name LIKE 'boundary_%'"
+        XCTAssertEqual(try count(boundaries, in: db), 0)
+        let original = "SELECT count(*) FROM session_ui_state WHERE server_id = 's' AND oldest_cursor = 'old'"
+        XCTAssertEqual(try count(original, in: db), 1)
+        try db.query("ALTER TABLE unavailable RENAME TO bookmarked_messages")
+        try db.query("ALTER TABLE session_ui_state ADD COLUMN boundary_first_message_id TEXT")
+        let migrated = try CacheStartup.open(at: cacheFile)
+        XCTAssertEqual(try db.userVersion, 2)
+        XCTAssertEqual(try count(boundaries, in: db), 2)
+        XCTAssertEqual(migrated.loadSessionUIStateSync(serverId: "s", sessionId: "t")?.oldestCursor, "old")
+        try db.query("ALTER TABLE bookmarked_messages DROP COLUMN history_row_id")
+        _ = try CacheStartup.open(at: cacheFile)
+        try db.query("SELECT history_row_id FROM bookmarked_messages LIMIT 0")
+        try db.query("PRAGMA user_version = 99")
+        XCTAssertThrowsError(try CacheStartup.open(at: cacheFile)) {
+            guard case CacheStartup.Failure.newerVersion = $0 else { return XCTFail("应提示升级客户端") }
+        }
+        XCTAssertEqual(try db.userVersion, 99)
+        XCTAssertEqual(try count(original, in: db), 1)
+        print("M5_MIGRATION v1 rollback=1 partial=2 repair=2 newer=99 preserved=1")
+    }
+
+    func testPreviousOutboxKeepsDraftIDsAndDispatchModesAcrossUpgrade() async throws {
+        let file = directory.appendingPathComponent("delivery.sqlite3")
+        let profile = ConnectionProfile(id: connection, baseURL: try XCTUnwrap(URL(string: "https://desktop.example")),
+                                        environmentId: "test", label: "Fixture", serverVersion: "test", requestedAccess: .interactive)
+        let scope = DeliveryScope(profile: profile, threadId: ThreadID("t")!)
+        // 直接写入旧版表和旧 JSON，避免新编码器与解码器同步变化掩盖兼容问题。
+        let key = Data(#"{"connectionId":"\#(connection.uuidString)","environmentId":"test","threadId":"t"}"#.utf8)
+        let draft = MessageDraft(version: 3, text: "next\n草稿")
+        do {
+            let db = try LocalSQLite(file: file)
+            try db.query("""
+                CREATE TABLE drafts(scope BLOB PRIMARY KEY NOT NULL, version INTEGER NOT NULL,
+                                    text BLOB NOT NULL, submitted INTEGER NOT NULL DEFAULT 0)
+                """)
+            try db.query("""
+                CREATE TABLE outbox(scope BLOB NOT NULL, version INTEGER NOT NULL, message BLOB NOT NULL,
+                                    payload BLOB NOT NULL, PRIMARY KEY(scope, version), UNIQUE(scope, message))
+                """)
+            try db.query("PRAGMA user_version = 1")
+            try db.query("INSERT INTO drafts VALUES (?, 3, ?, 2)", [.blob(key), .blob(Data(draft.text.utf8))])
+            for version in 1...2 {
+                let mode = version == 1 ? "start_immediately" : "queue_after_active"
+                let queue = version == 1 ? "" : #""explicitQueue":true,"#
+                let payload = Data(#"""
+                {"type":"message.dispatch","threadId":"t","createdBy":"user","creationSource":"mobile",
+                 "commandId":"c\#(version)","messageId":"m\#(version)","text":"fixture-\#(version)","attachments":[],
+                 \#(queue)"dispatchMode":{"type":"\#(mode)"}}
+                """#.utf8)
+                try db.query("INSERT INTO outbox VALUES (?, ?, ?, ?)",
+                             [.blob(key), .integer(Int64(version)), .blob(Data("m\(version)".utf8)), .blob(payload)])
+            }
+        }
+        let store = DeliveryStore(file: file)
+        let saved = try await store.load(scope)
+        XCTAssertEqual(saved.draft, draft)
+        XCTAssertEqual(saved.pending.map(\.commandId.rawValue), ["c1", "c2"])
+        XCTAssertEqual(saved.pending.map(\.messageId.rawValue), ["m1", "m2"])
+        XCTAssertEqual(saved.pending.map(\.dispatchMode.type), [.startImmediately, .queueAfterActive])
+        XCTAssertEqual(saved.pending.map(\.explicitQueue), [nil, true])
+        try await store.save(MessageDraft(version: 4, text: "updated"), in: scope)
+        let db = try LocalSQLite(file: file)
+        try db.query("PRAGMA user_version = 99")
+        do {
+            _ = try await DeliveryStore(file: file).load(scope)
+            XCTFail("新版发件箱需要拒绝访问")
+        } catch T3Error.storage {}
+        XCTAssertEqual(try db.userVersion, 99)
+        XCTAssertEqual(try count("SELECT count(*) FROM outbox", in: db), 2)
+        // 撤销本测试的版本哨兵。没有改变旧表的结构。
+        try db.query("PRAGMA user_version = 1")
+        let reopened = try await DeliveryStore(file: file).load(scope)
+        XCTAssertEqual(reopened.draft.text, "updated")
+        XCTAssertEqual(reopened.pending, saved.pending)
+    }
+
+    private func listing() throws -> ThreadListing {
+        try history.decode(["id": "t", "projectId": "p", "title": "Fixture", "status": "idle",
+                            "updatedAt": "2026-12-29T00:00:00Z"])
+    }
+
+    func testPreviousCacheReopensAtCompleteBoundaryAndContinuesToFirstMessage() async throws {
+        let latest = try history.snapshot(211...220)
+        let anchor = ReadingPosition(pinned: false, anchor: "1:ti80")
+        do {
+            var timeline = ThreadTimeline(snapshot: latest)
+            for first in [171, 131, 91, 51, 11] { try history.prepend(first...(first + 39), to: &timeline) }
+            XCTAssertEqual(timeline.rows.count, 210)
+            let previous = ReadingCache(database: LocalCacheDatabase(databaseURL: cacheFile))
+            try await previous.save(ReadingWindow(timeline: timeline, position: anchor), for: connection)
+            await previous.flush()
+        }
+        let cache = ReadingCache(database: try CacheStartup.open(at: cacheFile))
+        let saved = await cache.window(for: try listing(), connection: connection)
+        let window = try XCTUnwrap(saved)
+        XCTAssertEqual(window.position, anchor)
+        XCTAssertEqual(window.rows.compactMap { $0.messageId?.rawValue }, (51...220).map { "m\($0)" })
+        XCTAssertEqual(window.historyCursor, "before-51")
+        XCTAssertTrue(window.slice.verified)
+        var timeline = ThreadTimeline(snapshot: latest, restoring: window.restorationSlice)
+        XCTAssertEqual(timeline.nextPage?.cursor, "before-51")
+        try history.prepend(11...50, to: &timeline)
+        XCTAssertEqual(timeline.nextPage?.cursor, "before-11")
+        try history.prepend(1...10, to: &timeline)
+        let ids = timeline.rows.compactMap { $0.messageId?.rawValue }
+        XCTAssertEqual(ids, (1...220).map { "m\($0)" })
+        XCTAssertEqual(timeline.sequence, 700)
+        XCTAssertNil(timeline.nextPage)
+        print("M5_HISTORY disk=\(window.rows.count) range=51...220 anchor=1:ti80 cursor=before-51 count=\(ids.count) unique=\(Set(ids).count) sequence=\(timeline.sequence)")
+    }
+
+    func testReadingStateAndDeferredCommitFailuresPreserveOriginalSlice() async throws {
+        let prior = ReadingWindow(snapshot: try history.snapshot(41...50), position: ReadingPosition(pinned: false, anchor: "1:ti43"))
+        let next = ReadingWindow(snapshot: try history.snapshot(31...50), position: .bottom)
+        let thread = try listing()
+        let cache = ReadingCache(database: try CacheStartup.open(at: cacheFile))
+        try await cache.save(prior, for: connection)
+        let db = try LocalSQLite(file: cacheFile)
+        try db.query("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        try db.query("CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        // 底座写连接启用了外键。第二个触发器只在 COMMIT 时产生外键错误。
+        for fault in ["SELECT RAISE(ABORT, 'state')", "INSERT INTO child VALUES (1)"] {
+            try db.query("CREATE TRIGGER fail_state AFTER INSERT ON session_ui_state BEGIN \(fault); END")
+            do {
+                try await cache.save(next, for: connection)
+                XCTFail("必须报告事务失败")
+            } catch T3Error.storage {}
+            try db.query("DROP TRIGGER fail_state")
+            let reopened = ReadingCache(database: try CacheStartup.open(at: cacheFile))
+            let recovered = await reopened.window(for: thread, connection: connection)
+            XCTAssertEqual(recovered?.rows, prior.rows)
+            XCTAssertEqual(recovered?.historyCursor, prior.historyCursor)
+            XCTAssertEqual(recovered?.position, prior.position)
+        }
+        try await cache.save(next, for: connection)
+        let updated = await cache.window(for: thread, connection: connection)
+        XCTAssertEqual(updated?.rows, next.rows)
+        XCTAssertEqual(updated?.historyCursor, next.historyCursor)
+        XCTAssertEqual(updated?.position, next.position)
+    }
+}

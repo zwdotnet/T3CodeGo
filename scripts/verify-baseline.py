@@ -1,4 +1,4 @@
-"""在干净检出上核对 M0 的依赖边界、固定快照与宿主资源。仅用 Python 标准库。"""
+"""在干净检出上核对依赖边界、固定快照与宿主资源。仅用 Python 标准库。"""
 
 import argparse
 import hashlib
@@ -62,9 +62,14 @@ def check_sources():
 
 
 def check_fixtures():
+    wire = sorted((ROOT / FIXTURES).glob("v2-*.json"))
+    manifest = hashlib.sha256()
+    for path in wire:
+        manifest.update(path.name.encode("utf-8") + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    require(len(wire) == 23 and manifest.hexdigest() == "6b1bf4983a00af793b2afc0f8d5da73e779a412d40d7e78516f92328dcf9abc5",
+            "固定 v2 样例清单或内容变化")
     hashes = {
-        FIXTURES / "v2-thread-bounded-snapshot.json": "3ef0c018f2891f2d77b4060a74a989c9b036cdb8ca9783bd8291e324652893fd",
-        FIXTURES / "v2-send-command.json": "f82bdd6a59bc0773f2c3e1abd495c8a7849f98f3e970a35e8b08c43b0eadc89b",
+        FIXTURES / "current-v2.json": "58cf63712732dbf46963354c68d04bbc8ca99312cd8eca805df780d625d3f305",
         Path("docs/licenses/T3Code-MIT.txt"): "935d8f2af0c703f9c39517ee57cc4930b19d02d533be930b63f0e82f93614b43",
     }
     for path, expected in hashes.items():
@@ -74,7 +79,7 @@ def check_fixtures():
     for name in ["subscribe-thread.json", "dispatch-text.json"]:
         data = json.loads((ROOT / FIXTURES / name).read_bytes())
         require(data in samples, f"样例与技术方案不符 {name}")
-    print("4 个 v2 样例及上游许可已核对")
+    print("23 份固定 v2 文件、1 份隔离回包、2 份方案样例及上游许可已核对")
 
 
 def check_resources():
