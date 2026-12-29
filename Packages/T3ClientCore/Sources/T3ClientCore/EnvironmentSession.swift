@@ -1,0 +1,99 @@
+import Foundation
+
+/// 一个实例只服务一代已选择的连接。切换后关闭实例，旧请求无法写回新会话。
+public actor EnvironmentSession {
+    public nonisolated let profile: ConnectionProfile
+    private let vault: any CredentialVault
+    private let service: T3Service
+    private var grant: SessionGrant?
+    private var renewal: Task<SessionGrant, Error>?
+    private var closed = false
+
+    public init(profile: ConnectionProfile, vault: any CredentialVault, service: T3Service) {
+        self.profile = profile
+        self.vault = vault
+        self.service = service
+    }
+
+    public func close() {
+        closed = true
+        renewal?.cancel()
+        renewal = nil
+        grant = nil
+    }
+
+    public func shell() async throws -> RemoteShell {
+        let (snapshot, access): (ShellSnapshot, SessionAccess) = try await read(.shell)
+        return RemoteShell(snapshot: snapshot, access: access)
+    }
+
+    public func thread(_ thread: ThreadListing) async throws -> (snapshot: ThreadBoundedSnapshot, access: SessionAccess) {
+        let (snapshot, access): (ThreadBoundedSnapshot, SessionAccess) = try await read(.bounded(thread.id))
+        guard snapshot.projection.thread.id == thread.id,
+              snapshot.projection.thread.projectId == thread.projectId else { throw T3Error.threadMismatch }
+        return (snapshot, access)
+    }
+
+    private func checkActive() throws {
+        try Task.checkCancellation()
+        if closed { throw CancellationError() }
+    }
+
+    private func read<T: Decodable>(_ endpoint: Endpoint) async throws -> (T, SessionAccess) {
+        try checkActive()
+        let host = try await service.discover(profile.baseURL, expected: profile.environmentId)
+        try checkActive()
+        let saved = try grant ?? SessionGrant.restore(for: profile, from: vault)
+        grant = saved
+        let renewable = host.capabilities.accessTokenRenewal == true && saved.kind == .dpop
+        if renewable && (service.now() >= saved.renewalDate || renewal != nil) {
+            let fresh = try await renew(saved)
+            return try await load(endpoint, using: fresh)
+        }
+        guard service.now() < saved.expiresAt else { throw T3Error.sessionExpired }
+        do {
+            return try await load(endpoint, using: saved)
+        } catch T3Error.sessionExpired where renewable {
+            let fresh = try await renew(saved)
+            return try await load(endpoint, using: fresh)
+        }
+    }
+
+    private func load<T: Decodable>(_ endpoint: Endpoint, using active: SessionGrant) async throws -> (T, SessionAccess) {
+        try checkActive()
+        let state: SessionState = try await service.http.get(.session, on: profile.baseURL, using: active)
+        let access = try state.access(for: active)
+        try checkActive()
+        let value: T = try await service.http.get(endpoint, on: profile.baseURL, using: active)
+        try checkActive()
+        return (value, access)
+    }
+
+    private func renew(_ previous: SessionGrant) async throws -> SessionGrant {
+        try checkActive()
+        if let current = grant, current.token != previous.token || current.expiresAt != previous.expiresAt {
+            return current
+        }
+        if let renewal { return try await renewal.value }
+        let task = Task { try await self.replaceGrant(previous) }
+        renewal = task
+        defer { renewal = nil }
+        return try await task.value
+    }
+
+    private func replaceGrant(_ previous: SessionGrant) async throws -> SessionGrant {
+        try checkActive()
+        guard let key = previous.deviceKey else { throw T3Error.sessionExpired }
+        let result = try await service.http.exchange(on: profile.baseURL, subject: previous.token, key: key, access: nil)
+        try checkActive()
+        var replacement = try SessionGrant(profile: profile, response: result, key: key, now: service.now())
+        replacement.sessionId = previous.sessionId
+        let state: SessionState = try await service.http.get(.session, on: profile.baseURL, using: replacement)
+        _ = try state.access(for: replacement)
+        replacement.sessionId = state.sessionId
+        try checkActive()
+        try replacement.persist(in: vault)
+        grant = replacement
+        return replacement
+    }
+}

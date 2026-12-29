@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   verify:
-    name: M0 / ${{ matrix.lane }}
+    name: iOS / ${{ matrix.lane }}
     runs-on: macos-15
     timeout-minutes: 45
     strategy:

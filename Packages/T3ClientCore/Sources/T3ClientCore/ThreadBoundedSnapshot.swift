@@ -1,6 +1,6 @@
 import Foundation
 
-/// /api/orchestration/threads/{threadId}/bounded 的未压缩窗口。只解码 M0 阅读所需的投影。
+/// /api/orchestration/threads/{threadId}/bounded 的未压缩窗口。
 public struct ThreadBoundedSnapshot: Decodable, Sendable {
     public let snapshotSequence: UInt64
     public let projection: ThreadProjection
@@ -64,6 +64,8 @@ public struct ThreadSummary: Decodable, Sendable {
     public let id: ThreadID
     public let projectId: ProjectID
     public let title: String
+    public let worktreePath: String?
+    public let branch: String?
 }
 
 public struct ThreadMessage: Decodable, Sendable {
@@ -96,9 +98,14 @@ public struct TurnItem: Decodable, Sendable {
     public let type: String
     public let messageId: MessageID?
     public let text: String?
+    public let title: String?
+    public let status: String?
+    public let streaming: Bool
+    public let exitCode: Int?
 
     private enum CodingKeys: CodingKey {
-        case id, threadId, type, messageId, text
+        case id, threadId, type, messageId, text, title, status, streaming, exitCode
+        case message, markdown, input, description, fileName, prompt, summary, toolName, pattern
     }
 
     public init(from decoder: Decoder) throws {
@@ -106,13 +113,37 @@ public struct TurnItem: Decodable, Sendable {
         id = try fields.decode(TurnItemID.self, forKey: .id)
         threadId = try fields.decode(ThreadID.self, forKey: .threadId)
         type = try fields.decode(String.self, forKey: .type)
+        title = try fields.decodeIfPresent(String.self, forKey: .title)
+        status = try fields.decodeIfPresent(String.self, forKey: .status)
+        streaming = try fields.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+        exitCode = type == "command_execution" ? try fields.decodeIfPresent(Int.self, forKey: .exitCode) : nil
+        if type == "user_message" || type == "assistant_message" {
+            messageId = try fields.decode(MessageID.self, forKey: .messageId)
+        } else {
+            messageId = nil
+        }
         switch type {
         case "user_message", "assistant_message":
-            messageId = try fields.decode(MessageID.self, forKey: .messageId)
             text = try fields.decode(String.self, forKey: .text)
+        case "proposed_plan":
+            text = try fields.decodeIfPresent(String.self, forKey: .markdown)
+        case "system_notice", "run_interrupt_request", "run_interrupt_result":
+            text = try fields.decodeIfPresent(String.self, forKey: .message)
+        case "notification", "compaction", "handoff":
+            text = try fields.decodeIfPresent(String.self, forKey: .summary)
+        case "dynamic_tool":
+            text = try fields.decodeIfPresent(String.self, forKey: .toolName)
+        case "file_search":
+            text = try fields.decodeIfPresent(String.self, forKey: .pattern)
+        case "command_execution":
+            let detail = try fields.decodeIfPresent(String.self, forKey: .description)
+                ?? fields.decodeIfPresent(String.self, forKey: .input)
+            text = detail.map { String($0.prefix(180)) }
+        case "file_change":
+            text = try fields.decodeIfPresent(String.self, forKey: .fileName)
+        case "approval_request":
+            text = try fields.decodeIfPresent(String.self, forKey: .prompt)
         default:
-            // 工具、思考及其他条目保留自身 ID 和顺序，不能要求它们拥有消息 ID。
-            messageId = nil
             text = nil
         }
     }

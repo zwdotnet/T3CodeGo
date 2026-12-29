@@ -1,0 +1,39 @@
+import Foundation
+
+/// 只向界面提供已知的诊断，不透传请求、响应正文或包含凭据的底层错误。
+public enum T3Error: LocalizedError, Equatable, Sendable {
+    case invalidLink, unsupportedVersion(Int?), environmentChanged, redirect
+    case localNetworkDenied, network, transportSecurity, invalidResponse, server(Int)
+    case pairingConsumed, pairingExpired, exchangeUncertain, unsupportedAuth
+    case sessionExpired, sessionRevoked, sessionChanged, proofRejected, readDenied
+    case keychain, storage, threadMismatch, threadUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidLink: return "链接无效。请使用电脑生成的完整配对链接。"
+        case .unsupportedVersion(let version):
+            if let version { return "电脑使用编排协议 v\(version)，需要 v2。" }
+            return "电脑没有提供编排协议版本，请检查 T3 Code 版本。"
+        case .environmentChanged: return "此地址对应的电脑环境已变更，请重新核对并配对。"
+        case .redirect: return "电脑返回了重定向。请使用该环境的直连地址。"
+        case .localNetworkDenied: return "请在系统设置中允许 T3CodeGo 访问本地网络。"
+        case .network: return "无法连接电脑，请检查网络和 T3 Server 是否运行。"
+        case .transportSecurity: return "系统未允许此连接，请检查主机地址和 HTTPS 证书。"
+        case .invalidResponse: return "电脑返回的数据与当前协议不兼容。"
+        case .server(let status): return "电脑暂时无法完成请求（HTTP \(status)）。"
+        case .pairingConsumed: return "这次配对已提交，请使用新的配对链接。"
+        case .pairingExpired: return "配对链接已过期、无效或已使用，请在电脑上生成新链接。"
+        case .exchangeUncertain: return "未能确认兑换结果。请在电脑上核对已授权设备，再生成新链接。"
+        case .unsupportedAuth: return "此电脑未提供可用的手机授权方式。"
+        case .sessionExpired: return "会话已失效，请重新配对。"
+        case .sessionRevoked: return "电脑已撤销此授权，请重新配对。"
+        case .sessionChanged: return "授权身份不匹配，请重新配对。"
+        case .proofRejected: return "设备证明验证失败，请核对手机时间和配对状态。"
+        case .readDenied: return "此会话缺少项目读取权限，请在电脑上授权 orchestration:read。"
+        case .keychain: return "无法读取或保存钥匙串中的会话，请解锁设备后重试。"
+        case .storage: return "本机数据保存失败，请检查可用空间。"
+        case .threadMismatch: return "返回的线程与当前选择不一致，请刷新项目。"
+        case .threadUnavailable: return "线程已移除或无法访问，请刷新项目。"
+        }
+    }
+}

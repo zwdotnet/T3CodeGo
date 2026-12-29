@@ -11,13 +11,22 @@ private extension PreviewConversation {
 @MainActor
 struct RootContainerView: View {
     let storageCheck: StorageCheck
+    @ObservedObject var store: WorkspaceStore
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     // 根视图只保留对象，逐帧的发布由 DrawerOffsetContainer 订阅。
     @State private var drag = DrawerDragController()
     @State private var drawerOpen = false
-    @State private var showingStorage = false
+    @State private var panel: Panel?
+    @State private var removing: ConnectionProfile?
+    @State private var needsRefresh = false
     @State private var preview: PreviewConversation?
+
+    private enum Panel: String, Identifiable {
+        case storage, add, pairAgain
+        var id: String { rawValue }
+    }
 
     private var theme: AppTheme { AppTheme(isDark: colorScheme == .dark) }
 
@@ -43,7 +52,7 @@ struct RootContainerView: View {
                     .background(
                         WindowDrawerPanInstaller(
                             isOpen: drawerOpen,
-                            isEnabled: !showingStorage,
+                            isEnabled: panel == nil && removing == nil,
                             drawerWidth: drawerWidth,
                             onPanBegan: { drag.isDragging = true },
                             onPanChanged: { translation in
@@ -66,7 +75,28 @@ struct RootContainerView: View {
             }
         }
         .background(theme.background.ignoresSafeArea())
-        .sheet(isPresented: $showingStorage) { StorageCheckView(check: storageCheck) }
+        .sheet(item: $panel) { choice in
+            switch choice {
+            case .storage: StorageCheckView(check: storageCheck)
+            case .add, .pairAgain:
+                PairingView(store: store, replacing: choice == .pairAgain ? store.active : nil) {
+                    preview = nil
+                }
+            }
+        }
+        .alert(item: $removing) { profile in
+            Alert(title: Text("移除「\(profile.label)」？"),
+                  message: Text("将删除这台电脑在本机的授权、缓存与阅读位置。电脑端的设备授权可在 Sharing & access 中撤销。"),
+                  primaryButton: .destructive(Text("移除")) { Task { await store.remove(profile.id) } },
+                  secondaryButton: .cancel(Text("取消")))
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { needsRefresh = true }
+            if phase == .active && needsRefresh {
+                needsRefresh = false
+                store.refresh()
+            }
+        }
     }
 
     private func finishDrag(open: Bool) {
@@ -94,12 +124,14 @@ struct RootContainerView: View {
                 .font(.title2.bold())
                 .foregroundColor(theme.textPrimary)
                 .padding(.horizontal, 12)
-            Label("connection.empty", systemImage: "desktopcomputer")
-                .font(.subheadline)
-                .foregroundColor(theme.textSecondary)
-                .padding(.horizontal, 12)
+            WorkspaceSidebar(store: store, theme: theme, add: { panel = .add },
+                             pairAgain: { panel = .pairAgain }, remove: { removing = store.active }) { thread in
+                preview = nil
+                store.open(thread)
+                if drawerOpen { finishDrag(open: false) }
+            }
             Divider().padding(.vertical, 4)
-            ForEach(PreviewConversation.allCases, id: \.self) { conversation in
+            ForEach(store.active == nil ? PreviewConversation.allCases : [], id: \.self) { conversation in
                 Button {
                     preview = conversation
                     if drawerOpen { finishDrag(open: false) }
@@ -120,7 +152,7 @@ struct RootContainerView: View {
                 .accessibilityIdentifier("sidebar.\(conversation.rawValue)")
             }
             Spacer(minLength: 0)
-            Button { showingStorage = true } label: {
+            Button { panel = .storage } label: {
                 Label("storage.title", systemImage: "internaldrive")
                     .frame(minHeight: 44)
             }
@@ -146,7 +178,10 @@ struct RootContainerView: View {
                     .accessibilityLabel(Text("sidebar.open"))
                     .accessibilityIdentifier("navigation.drawer")
                 }
-                Text(preview?.title ?? "T3CodeGo")
+                Group {
+                    if let preview { Text(preview.title) }
+                    else { Text(store.thread?.title ?? store.project?.title ?? store.active?.label ?? "T3CodeGo") }
+                }
                     .font(.headline)
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
@@ -158,6 +193,14 @@ struct RootContainerView: View {
                         .frame(minHeight: 44)
                         .padding(.horizontal, 8)
                         .accessibilityIdentifier("preview.exit")
+                } else if store.active != nil {
+                    if store.loading { ProgressView().padding(.horizontal, 12) }
+                    else {
+                        Button(action: store.refresh) {
+                            Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("刷新").accessibilityIdentifier("workspace.refresh")
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -166,6 +209,8 @@ struct RootContainerView: View {
             if let preview {
                 ChatPreviewView(conversation: preview, theme: theme)
                     .id(preview)
+            } else if let host = store.active {
+                workspaceDetail(host, openDrawer: openDrawer)
             } else {
                 VStack(spacing: 18) {
                     Image(systemName: "laptopcomputer")
@@ -175,9 +220,16 @@ struct RootContainerView: View {
                     Text("connection.empty")
                         .font(.title2.bold())
                         .foregroundColor(theme.textPrimary)
-                    Button("preview.open") { preview = .standard }
+                    if let issue = store.issue {
+                        Text(issue.localizedDescription).font(.footnote).foregroundColor(.red)
+                        Button("重试") { Task { await store.restore() } }
+                    }
+                    Button("添加电脑") { panel = .add }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
+                        .disabled(store.changingConnection)
+                        .accessibilityIdentifier("home.pair")
+                    Button("preview.open") { preview = .standard }
                         .accessibilityIdentifier("home.preview")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -185,6 +237,55 @@ struct RootContainerView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func workspaceDetail(_ host: ConnectionProfile, openDrawer: (() -> Void)?) -> some View {
+        if let project = store.project {
+            Label(store.thread?.worktreePath ?? project.workspaceRoot, systemImage: "folder")
+                .font(.caption).foregroundColor(theme.textSecondary).lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18).padding(.vertical, 8)
+                .accessibilityIdentifier("thread.workspace")
+        }
+        if store.offline || store.issue != nil || store.saveFailed {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    if store.offline { Label("离线 · 仅显示本机缓存", systemImage: "wifi.slash") }
+                    if let issue = store.issue { Text(issue.localizedDescription) }
+                    if store.saveFailed { Text("新内容未能写入缓存，请检查本机存储。") }
+                }
+                .font(.footnote)
+                Spacer()
+                Button("重试", action: store.refresh).disabled(store.loading)
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            .background(Color.orange.opacity(0.12))
+        }
+        if let window = store.window {
+            ThreadReaderView(connection: host.id, window: window, theme: theme, cached: store.cachedWindow) { position in
+                store.updatePosition(position, threadId: window.threadId, fetchedAt: window.fetchedAt)
+            }
+            .id(host.id.uuidString + window.threadId.rawValue)
+        } else {
+            VStack(spacing: 16) {
+                if store.loading || store.changingConnection {
+                    ProgressView(store.thread == nil ? "正在读取项目…" : "正在读取线程…")
+                } else if store.workspace == nil && store.issue != nil && !store.offline {
+                    Button("重新配对") { panel = .pairAgain }.buttonStyle(.bordered)
+                } else if store.offline && (store.thread != nil || store.workspace == nil) {
+                    Text("本机还没有此内容的缓存")
+                } else if store.workspace?.snapshot.projects.isEmpty == true {
+                    Text("这台电脑还没有项目")
+                } else if let openDrawer {
+                    Button(action: openDrawer) { Label("选择项目和线程", systemImage: "sidebar.left") }
+                        .buttonStyle(.bordered)
+                } else {
+                    Text("请从左侧选择线程")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 }
 

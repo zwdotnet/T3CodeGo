@@ -42,7 +42,7 @@ if [[ "$lane" == device ]]; then
     for config in debug release; do
         logged "spm-$config" swift test --package-path Packages/T3ClientCore \
             --configuration "$config" -Xswiftc -warnings-as-errors
-        grep -Eq 'Executed (9|[1-9][0-9]+) tests, with 0 failures' "$logs/spm-$config.log"
+        grep -Eq 'Executed (1[7-9]|[2-9][0-9]|[1-9][0-9]{2,}) tests, with 0 failures' "$logs/spm-$config.log"
         if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
     done
     for config in Debug Release; do
@@ -136,7 +136,7 @@ for suite in T3CodeGoTests T3CodeGoUITests; do
         -destination "platform=iOS Simulator,id=$udid" -resultBundlePath "$result" \
         -parallel-testing-enabled NO -only-testing:"$suite" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 120 ONLY_ACTIVE_ARCH=YES \
-        SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
+        ENABLE_TESTABILITY=YES SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
     xcrun xcresulttool get test-results summary --path "$result" > "$logs/$suite.json"
     python3 - "$logs/$suite.json" "$suite" <<'PY'
 import json
@@ -144,7 +144,7 @@ from pathlib import Path
 import sys
 
 summary = json.loads(Path(sys.argv[1]).read_text())
-expected = 16 if sys.argv[2] == 'T3CodeGoTests' else 2
+expected = 25 if sys.argv[2] == 'T3CodeGoTests' else 3
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
 PY

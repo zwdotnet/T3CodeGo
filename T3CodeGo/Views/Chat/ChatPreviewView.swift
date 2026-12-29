@@ -71,7 +71,7 @@ struct ChatPreviewView: View {
             case .question(let id, let text):
                 result.append(ChatListRowDescriptor(
                     id: "msg-" + id, contentSignature: signature, estimatedHeight: 54, topSpacing: 22,
-                    makeView: { AnyView(question(text, width: width)) }
+                    makeView: { AnyView(UserMessageBubble(text: text, width: width, theme: theme)) }
                 ))
             case .answer(let id, let text, let steps):
                 if !steps.isEmpty {
@@ -92,18 +92,6 @@ struct ChatPreviewView: View {
             }
         }
         return result
-    }
-
-    private func question(_ text: String, width: CGFloat) -> some View {
-        let built = MarkdownRendererView.buildPlainLinkedNSAttributed(text, theme: theme, linkContext: .empty)
-        return SelectableRichTextView(
-            attributedText: built.attributed, cacheKey: built.cacheKey,
-            maxWidth: max(100, width - 72), shrinkToFitWidth: true, tintColor: UIColor(theme.accent)
-        )
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.userBubble))
-        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private func process(id: String, steps: [String], expanded: Bool) -> some View {

@@ -8,6 +8,30 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testInvalidPairingLinkAndCancellation() {
+        let app = XCUIApplication()
+        app.launch()
+        let add = app.buttons["home.pair"]
+        waitForTap(add)
+        add.tap()
+        let field = app.secureTextFields["pair.link"]
+        waitForTap(field)
+        field.tap()
+        field.typeText("invalid")
+        app.buttons["pair.test"].tap()
+        XCTAssertTrue(app.staticTexts["pair.error"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["pair.confirm"].exists)
+        app.buttons["pair.cancel"].tap()
+        waitForTap(add)
+        add.tap()
+        waitForTap(field)
+        XCTAssertFalse(app.buttons["pair.test"].isEnabled)
+        XCTAssertFalse(app.staticTexts["pair.error"].exists)
+        app.buttons["pair.cancel"].tap()
+        waitForTap(add)
+    }
+
+    @MainActor
     func testChatPreview() {
         let app = XCUIApplication()
         let pad = UIDevice.current.userInterfaceIdiom == .pad

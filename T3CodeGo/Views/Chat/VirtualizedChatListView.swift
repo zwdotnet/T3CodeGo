@@ -333,6 +333,7 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
     let scrollRequestAnimated: Bool
     let scrollRequestOnlyIfPinned: Bool
     var scrollToMessageRequest: ScrollToMessageRequest? = nil
+    var initialMessageId: String? = nil
     let backgroundColor: UIColor
     let horizontalInset: CGFloat
     let handle: ChatScrollHandle
@@ -373,7 +374,8 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
             scrollRequestId: scrollRequestId,
             scrollRequestAnimated: scrollRequestAnimated,
             scrollRequestOnlyIfPinned: scrollRequestOnlyIfPinned,
-            scrollToMessageRequest: scrollToMessageRequest
+            scrollToMessageRequest: scrollToMessageRequest,
+            initialMessageId: initialMessageId
         )
     }
 }
@@ -392,6 +394,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     private var currentSessionKey: String = ""
     private var lastScrollRequestId: Int = -1
     private var lastMessageScrollToken: Int = -1
+    private var initialAnchor: String?
     private var isPinnedToBottom: Bool = true
     private var lastReportedPinned: Bool = true
     private var isReadingScrollActive: Bool = false
@@ -512,6 +515,13 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
                 layout.invalidateLayout()
                 layout.prepare()
                 collectionView.reloadData()
+                if let anchor = initialAnchor {
+                    initialAnchor = nil
+                    if scrollToMessageOrRow(id: anchor, animated: false) {
+                        hasPerformedInitialScroll = true
+                        return
+                    }
+                }
                 if isPinnedToBottom && !items.isEmpty {
                     hasPerformedInitialScroll = true
                     jumpToLayoutBottomBeforeLayout()
@@ -558,7 +568,8 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         scrollRequestId: Int,
         scrollRequestAnimated: Bool,
         scrollRequestOnlyIfPinned: Bool,
-        scrollToMessageRequest: ScrollToMessageRequest? = nil
+        scrollToMessageRequest: ScrollToMessageRequest? = nil,
+        initialMessageId: String? = nil
     ) {
         view.backgroundColor = backgroundColor
         collectionView.backgroundColor = backgroundColor
@@ -578,6 +589,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
 
         if sessionChanged {
             preserveAnchorOnNextResize = false
+            initialAnchor = nil
             isUserInteracting = false
             hasNotifiedNearTopForCurrentApproach = false
             pendingMeasuredHeights.removeAll(keepingCapacity: true)
@@ -587,24 +599,29 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
                 // 同名消息 ID 可能出现在不同连接中，切换窗口时丢弃上一窗口的高度。
                 layout.updateItems(newItems, clearCache: true)
                 collectionView.reloadData()
-                if let targetReq = pendingTargetScroll,
-                   collectionView.bounds.height > 1,
-                   scrollToMessageOrRow(id: targetReq.messageId, animated: false) {
-                    hasPerformedInitialScroll = true
-                } else {
-                    setPinnedToBottom(true)
-                    if collectionView.bounds.height > 1 {
-                        hasPerformedInitialScroll = true
-                        // Jump directly to estimated bottom before first layoutIfNeeded so opening a 220-message
-                        // conversation only instantiates the bottom viewport cells, never cells 0...210.
-                        jumpToLayoutBottomBeforeLayout()
-                        collectionView.layoutIfNeeded()
-                        settleVisibleHeights(pinBottom: true)
-                    } else {
-                        isApplyingOffset = true
-                        collectionView.setContentOffset(CGPoint(x: 0, y: minOffsetY), animated: false)
-                        isApplyingOffset = false
+                if let target = pendingTargetScroll?.messageId ?? initialMessageId {
+                    // 冷启动时 UIKit 可能还没有实际视口，首次布局再消费阅读锚点。
+                    if collectionView.bounds.height <= 1 || collectionView.bounds.width <= 1 {
+                        initialAnchor = target
+                        hasPerformedInitialScroll = false
+                        return
                     }
+                    if scrollToMessageOrRow(id: target, animated: false) {
+                        hasPerformedInitialScroll = true
+                        return
+                    }
+                }
+                setPinnedToBottom(true)
+                if collectionView.bounds.height > 1 {
+                    hasPerformedInitialScroll = true
+                    // 首轮布局前跳至估计底部，长对话只实例化底部视口中的 cell。
+                    jumpToLayoutBottomBeforeLayout()
+                    collectionView.layoutIfNeeded()
+                    settleVisibleHeights(pinBottom: true)
+                } else {
+                    isApplyingOffset = true
+                    collectionView.setContentOffset(CGPoint(x: 0, y: minOffsetY), animated: false)
+                    isApplyingOffset = false
                 }
             }
             return
@@ -830,10 +847,13 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     }
 
     private func reportReadingPosition() {
+        guard let notify = onReadingPositionChanged else { return }
+        let session = currentSessionKey
         let pinned = isPinnedToBottom
         let anchor = pinned ? nil : resolveTopVisibleMessageId()
         DispatchQueue.main.async { [weak self] in
-            self?.onReadingPositionChanged?(pinned, anchor)
+            guard self?.currentSessionKey == session else { return }
+            notify(pinned, anchor)
         }
     }
 
