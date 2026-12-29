@@ -2,6 +2,17 @@ name: T3CodeGo iOS 15
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 构建范围
+        type: choice
+        default: all
+        options: [all, device, simulators, iphone, ipad]
+      simulator_runner:
+        description: 模拟器构建机
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel]
   pull_request:
     branches: [main]
   push:
@@ -13,12 +24,19 @@ permissions:
 jobs:
   verify:
     name: iOS / ${{ matrix.lane }}
-    runs-on: macos-15
+    runs-on: ${{ matrix.lane == 'device' && 'macos-15' || inputs.simulator_runner || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        lane: [device, iphone, ipad]
+        lane: >-
+          ${{ fromJSON(
+            inputs.scope == 'simulators' && '["iphone","ipad"]' ||
+            inputs.scope == 'device' && '["device"]' ||
+            inputs.scope == 'iphone' && '["iphone"]' ||
+            inputs.scope == 'ipad' && '["ipad"]' ||
+            '["device","iphone","ipad"]'
+          ) }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:

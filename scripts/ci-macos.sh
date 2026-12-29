@@ -96,34 +96,27 @@ PY
     exit 0
 fi
 
-xcodebuild "${project[@]}" -showdestinations > "$logs/destinations.log" 2>&1
+simulator_sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
 xcrun simctl list devices available -j > "$logs/devices.json"
-# 取当前 Xcode 能运行且与任务设备类别一致的模拟器，缺少任一设备即失败。
-python3 - "$lane" "$logs" <<'PY' | tee "$logs/simulator.log"
+# 冷启动时 Xcode 可能只列出通用占位项。先从 CoreSimulator 选择与 SDK 对应的运行时。
+python3 - "$lane" "$logs" "$simulator_sdk" <<'PY' | tee "$logs/simulator.log"
 import json
 from pathlib import Path
-import re
 import sys
 
-lane, logs = sys.argv[1], Path(sys.argv[2])
-destinations = (logs / 'destinations.log').read_text().split('Ineligible destinations')[0]
-choices = []
-for runtime, devices in json.loads((logs / 'devices.json').read_text())['devices'].items():
-    if '.iOS-' not in runtime:
-        continue
-    version = tuple(map(int, re.findall(r'\d+', runtime)))
-    for device in devices:
-        name = device['name']
-        if name.lower().startswith(lane) and device['isAvailable'] and device['udid'] in destinations:
-            preferred = name in ('iPhone 16', 'iPad Air 11-inch (M3)')
-            choices.append((version, preferred, device['udid'], name, runtime))
+lane, logs, sdk = sys.argv[1:]
+runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-' + sdk.replace('.', '-')
+devices = json.loads((Path(logs) / 'devices.json').read_text())['devices'].get(runtime, [])
+choices = [d for d in devices if d['isAvailable'] and d['name'].lower().startswith(lane)]
 if not choices:
-    raise SystemExit('No eligible ' + lane + ' simulator')
-_, _, udid, name, runtime = max(choices)
-print(udid, name, runtime)
+    raise SystemExit(f'No available {lane} simulator for {runtime}')
+preferred = 'iPhone 16' if lane == 'iphone' else 'iPad Air 11-inch (M3)'
+device = next((d for d in choices if d['name'] == preferred), choices[0])
+print(device['udid'], device['name'], runtime)
 PY
 udid=$(cut -d ' ' -f 1 "$logs/simulator.log")
 xcrun simctl bootstatus "$udid" -b
+xcodebuild "${project[@]}" -showdestinations > "$logs/destinations.log" 2>&1
 appearance=light
 if [[ "$lane" == iphone ]]; then appearance=dark; fi
 xcrun simctl ui "$udid" appearance "$appearance"
@@ -133,7 +126,7 @@ echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 for suite in T3CodeGoTests T3CodeGoUITests; do
     result="$logs/$suite.xcresult"
     logged "$suite" xcodebuild "${project[@]}" -configuration Debug -sdk iphonesimulator \
-        -destination "platform=iOS Simulator,id=$udid" -resultBundlePath "$result" \
+        -destination "platform=iOS Simulator,id=$udid" -destination-timeout 120 -resultBundlePath "$result" \
         -parallel-testing-enabled NO -only-testing:"$suite" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 120 ONLY_ACTIVE_ARCH=YES \
         ENABLE_TESTABILITY=YES SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
