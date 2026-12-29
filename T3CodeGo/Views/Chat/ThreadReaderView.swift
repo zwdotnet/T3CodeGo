@@ -96,7 +96,9 @@ struct ThreadReaderView: View {
                         },
                         onReadingPositionChanged: { onPosition(ReadingPosition(pinned: $0, anchor: $1)) },
                         onReadingScrollChanged: { _ in }, onContentWidthChanged: { measuredWidth = $0 },
-                        onBackgroundTap: {}, onNearTop: {
+                        onBackgroundTap: {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }, onNearTop: {
                             if canLoadHistory && window.hasMore && historyIssue == nil { onEarlier(true) }
                         }
                     )
@@ -142,12 +144,16 @@ struct ThreadReaderView: View {
         if window.pendingRequests > 0 { return "\(window.pendingRequests) 项待处理 · " + range }
         switch window.runStatus {
         case "queued": return "排队中 · " + range
-        case "preparing", "starting", "running": return "运行中 · " + range
+        case "preparing": return "准备中 · " + range
+        case "starting": return "启动中 · " + range
+        case "running": return "运行中 · " + range
         case "waiting": return "等待输入 · " + range
         case "failed": return "运行失败 · " + range
-        case "cancelled", "interrupted": return "已中断 · " + range
+        case "cancelled": return "已取消 · " + range
+        case "interrupted": return "已中断 · " + range
+        case "rolled_back": return "已回退 · " + range
         case "completed": return "已完成 · " + range
-        default: return "只读 · " + range
+        default: return range
         }
     }
 

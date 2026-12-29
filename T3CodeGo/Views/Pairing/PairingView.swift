@@ -69,13 +69,13 @@ struct PairingView: View {
                         }
                         .pickerStyle(.segmented)
                         .accessibilityIdentifier("pair.access")
-                        Text("实际权限由电脑授予。当前版本提供只读浏览。")
+                        Text("发送消息和中断运行需要选择“读取和操作”，并获得电脑授权。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .disabled(authorizing)
                     Section {
                         if let previous {
-                            Text("配对成功后将移除本机「\(previous.label)」的旧授权与缓存。电脑上的项目和线程会保留。")
+                            Text("配对成功后将移除本机「\(previous.label)」的旧授权与缓存。原草稿和待核对消息保留在“本机发件箱”，仅供查阅。")
                                 .font(.footnote).foregroundColor(.orange)
                             if previous.environmentId != preview.environmentId {
                                 Text("环境 ID 已改变，请核实电脑身份。").foregroundColor(.red)

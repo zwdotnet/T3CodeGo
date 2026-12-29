@@ -8,6 +8,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case sessionExpired, sessionRevoked, sessionChanged, proofRejected, readDenied
     case keychain, storage, threadMismatch, threadUnavailable
     case historyBoundary, liveProtocol, ticketExpired
+    case operateDenied, commandRejected, threadBusy, runChanged
 
     public var errorDescription: String? {
         switch self {
@@ -38,6 +39,10 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .historyBoundary: return "历史分页边界已失效，请刷新线程后重新加载。"
         case .liveProtocol: return "实时数据格式与当前版本不兼容，请刷新或检查电脑版本。"
         case .ticketExpired: return "实时连接票据已过期，正在重新连接。"
+        case .operateDenied: return "当前授权只允许读取，请在电脑上核对操作权限。"
+        case .commandRejected: return "电脑未接受操作，请核对线程状态。"
+        case .threadBusy: return "线程正在运行或等待处理。可先编辑草稿。"
+        case .runChanged: return "目标运行已经结束或发生变化。"
         }
     }
 }

@@ -9,12 +9,16 @@ public struct ProjectSummary: Codable, Identifiable, Equatable, Sendable {
 
 public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
     public struct PendingRequest: Codable, Equatable, Sendable { public let kind: String }
+    public struct Model: Codable, Equatable, Sendable { public let model: String }
     public let id: ThreadID
     public let projectId: ProjectID
     public let title: String
     public let worktreePath: String?
     public let branch: String?
     public let status: String
+    public let modelSelection: Model?
+    public let activeRunId: RunID?
+    public let activityRunStatus: String?
     public let pendingRuntimeRequest: PendingRequest?
     public let updatedAt: String
 }

@@ -34,9 +34,8 @@ public actor EnvironmentSession {
         return (snapshot, access)
     }
 
-    func history(_ request: HistoryRequest) async throws -> ThreadHistoryPage {
-        let (page, _): (ThreadHistoryPage, SessionAccess) = try await read(.history(request.threadId, request.cursor))
-        return page
+    func history(_ request: HistoryRequest) async throws -> (page: ThreadHistoryPage, access: SessionAccess) {
+        try await read(.history(request.threadId, request.cursor))
     }
 
     func upgrade() async throws -> SocketUpgrade {

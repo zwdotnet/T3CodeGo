@@ -10,8 +10,9 @@ struct RPCControl: Encodable {
     }
 }
 
-enum RPCStream: Sendable {
+enum RPCStream: Hashable, Sendable {
     case shell, thread
+    case command(CommandID)
 }
 
 /// 一个路由表只属于一条 socket。注销的请求连 values 都不再解码。
@@ -20,6 +21,14 @@ struct RPCSubscriptions: Sendable {
     private var active: [RPCStream: String] = [:]
 
     subscript(_ stream: RPCStream) -> String? { active[stream] }
+
+    fileprivate func stream(for id: String) -> RPCStream? {
+        active.first { $0.value == id }?.key
+    }
+
+    mutating func retire(_ command: CommandID) {
+        active[.command(command)] = nil
+    }
 
     mutating func start<T: RPCPayload>(_ stream: RPCStream, _ payload: T) throws -> Data {
         guard active[stream] == nil else { throw T3Error.liveProtocol }
@@ -47,10 +56,11 @@ enum RPCFrame: Decodable, Sendable {
     case shell(String, [ShellChange])
     case thread(String, [ThreadChange])
     case exit(RPCStream, T3Error?)
+    case receipt(CommandID, Result<UInt64, T3Error>)
     case ping, pong, retired
 
     fileprivate static let routingKey = CodingUserInfoKey(rawValue: "dev.t3codego.rpc.subscriptions")!
-    private enum Keys: CodingKey { case _tag, requestId, values, exit }
+    private enum Keys: CodingKey { case _tag, requestId, values, exit, value, sequence }
     private struct Exit: Decodable {
         struct Cause: Decodable {
             struct Problem: Decodable { let reason: String? }
@@ -71,24 +81,32 @@ enum RPCFrame: Decodable, Sendable {
             if let string = try? fields.decode(String.self, forKey: .requestId) { id = string }
             else { id = String(try fields.decode(UInt64.self, forKey: .requestId)) }
             guard let requests = decoder.userInfo[Self.routingKey] as? RPCSubscriptions else { throw T3Error.liveProtocol }
-            let stream: RPCStream
-            if requests[.shell] == id { stream = .shell }
-            else if requests[.thread] == id { stream = .thread }
-            else { self = .retired; return }
+            guard let stream = requests.stream(for: id) else { self = .retired; return }
             if tag == "Exit" {
                 let exit = try fields.decode(Exit.self, forKey: .exit)
+                let denied = exit.cause?.contains { $0.error?.reason == "scope_not_granted" } == true
+                if case .command(let command) = stream {
+                    switch exit._tag {
+                    case "Success":
+                        let body = try fields.nestedContainer(keyedBy: Keys.self, forKey: .exit)
+                        let value = try body.nestedContainer(keyedBy: Keys.self, forKey: .value)
+                        self = .receipt(command, .success(try value.decode(UInt64.self, forKey: .sequence)))
+                    case "Failure": self = .receipt(command, .failure(denied ? .operateDenied : .commandRejected))
+                    default: throw T3Error.liveProtocol
+                    }
+                    return
+                }
                 switch exit._tag {
                 case "Success": self = .exit(stream, nil)
                 case "Failure":
-                    let denied = exit.cause?.contains { $0.error?.reason == "scope_not_granted" } == true
                     self = .exit(stream, denied ? .readDenied : .liveProtocol)
                 default: throw T3Error.liveProtocol
                 }
             } else if stream == .shell {
                 self = .shell(id, try fields.decode([ShellChange].self, forKey: .values))
-            } else {
+            } else if stream == .thread {
                 self = .thread(id, try fields.decode([ThreadChange].self, forKey: .values))
-            }
+            } else { throw T3Error.liveProtocol }
         default: throw T3Error.liveProtocol
         }
     }

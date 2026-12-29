@@ -1,3 +1,24 @@
+import Foundation
+
+/// 一次授权的本地命名空间。地址或身份变化时由新配对分配新的连接 ID。
+public struct DeliveryScope: Codable, Hashable, Sendable {
+    public let connectionId: UUID
+    public let environmentId: String
+    public let threadId: ThreadID
+
+    public init(profile: ConnectionProfile, threadId: ThreadID) {
+        connectionId = profile.id
+        environmentId = profile.environmentId
+        self.threadId = threadId
+    }
+}
+
+/// command 只提交一次。回包序号不参与线程的实时序号或消息确认。
+public enum DispatchResult: Equatable, Sendable {
+    case submitted(sequence: UInt64)
+    case confirmed
+}
+
 /// 手机用户提交的 message.dispatch 子集。只允许外部构造纯文本命令。
 public struct MessageDispatch: RPCPayload, Decodable, Equatable {
     public static let method = "orchestration.dispatchCommand"
@@ -67,4 +88,12 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
         deliveryIntent = nil
         dispatchMode = DispatchMode(type: mode)
     }
+}
+
+struct RunInterrupt: RPCPayload {
+    static let method = MessageDispatch.method
+    let type = "run.interrupt"
+    let commandId: CommandID
+    let threadId: ThreadID
+    let runId: RunID
 }

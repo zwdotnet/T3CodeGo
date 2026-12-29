@@ -30,6 +30,7 @@ public enum EntityKind {
     public enum Project {}
     public enum Thread {}
     public enum Command {}
+    public enum Run {}
     public enum Message {}
     public enum TurnItem {}
 }
@@ -37,5 +38,6 @@ public enum EntityKind {
 public typealias ProjectID = EntityID<EntityKind.Project>
 public typealias ThreadID = EntityID<EntityKind.Thread>
 public typealias CommandID = EntityID<EntityKind.Command>
+public typealias RunID = EntityID<EntityKind.Run>
 public typealias MessageID = EntityID<EntityKind.Message>
 public typealias TurnItemID = EntityID<EntityKind.TurnItem>

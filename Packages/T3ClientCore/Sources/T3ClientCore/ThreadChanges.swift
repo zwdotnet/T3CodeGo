@@ -1,12 +1,14 @@
 import Foundation
 
 struct ThreadRun: Decodable, Sendable {
-    let id: String
+    let id: RunID
     let threadId: ThreadID
+    let userMessageId: MessageID?
     let ordinal: UInt64
     let status: String
 
-    var active: Bool { ["preparing", "queued", "starting", "running", "waiting"].contains(status) }
+    var active: Bool { status == "queued" || interruptible }
+    var interruptible: Bool { ["preparing", "starting", "running", "waiting"].contains(status) }
 }
 
 struct RuntimeRequest: Decodable, Sendable {

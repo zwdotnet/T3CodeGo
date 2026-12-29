@@ -39,10 +39,17 @@ logged packages xcodebuild "${project[@]}" -resolvePackageDependencies
 logged targets xcodebuild -project T3CodeGo.xcodeproj -list
 
 if [[ "$lane" == device ]]; then
-    for config in debug release; do
-        logged "spm-$config" swift test --package-path Packages/T3ClientCore \
-            --configuration "$config" -Xswiftc -warnings-as-errors
-        grep -Eq 'Executed (1[7-9]|[2-9][0-9]|[1-9][0-9]{2,}) tests, with 0 failures' "$logs/spm-$config.log"
+    configs=(debug release)
+    package_test=(swift test --package-path Packages/T3ClientCore -Xswiftc -warnings-as-errors)
+    expected='(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,})'
+    if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
+        configs=(release)
+        package_test+=(--filter M3Tests)
+        expected='([3-9]|[1-9][0-9]+)'
+    fi
+    for config in "${configs[@]}"; do
+        logged "spm-$config" "${package_test[@]}" --configuration "$config"
+        grep -Eq "Executed $expected tests, with 0 failures" "$logs/spm-$config.log"
         if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
     done
     for config in Debug Release; do
@@ -125,16 +132,23 @@ echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 
 suites=(T3CodeGoTests T3CodeGoUITests)
 if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); fi
+if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 for suite in "${suites[@]}"; do
     selected="$suite"
     if [[ "$suite" == T3CodeGoUITests ]]; then
         if [[ "${CHAT_ONLY:-false}" == true ]]; then selected="$suite/T3CodeGoUITests/testChatPreview"; fi
         printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"
     fi
+    selections=(-only-testing:"$selected")
+    if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
+        selected="delivery-$lane"
+        selections=(-only-testing:T3CodeGoTests/ComposerInputTests)
+        if [[ "$lane" == iphone ]]; then selections+=(-only-testing:T3CodeGoTests/DeliveryTests); fi
+    fi
     result="$logs/$suite.xcresult"
     logged "$suite" xcodebuild "${project[@]}" -configuration Debug -sdk iphonesimulator \
         -destination "platform=iOS Simulator,id=$udid" -destination-timeout 120 -resultBundlePath "$result" \
-        -parallel-testing-enabled NO -only-testing:"$selected" -test-timeouts-enabled YES \
+        -parallel-testing-enabled NO "${selections[@]}" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 120 ONLY_ACTIVE_ARCH=YES \
         ENABLE_TESTABILITY=YES SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
     xcrun xcresulttool get test-results summary --path "$result" > "$logs/$suite.json"
@@ -146,7 +160,8 @@ import sys
 from textwrap import dedent
 
 summary = json.loads(Path(sys.argv[1]).read_text())
-expected = {'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1}[sys.argv[2]]
+expected = {'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
+            'delivery-iphone': 6, 'delivery-ipad': 1}[sys.argv[2]]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
 if sys.argv[2].startswith('T3CodeGoUITests'):
@@ -157,6 +172,11 @@ if sys.argv[2].startswith('T3CodeGoUITests'):
     print('T04_CODE_COPY verified')
 PY
 done
+
+if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
+    grep -F "M3_INPUT $lane " "$logs/T3CodeGoTests.log"
+    exit 0
+fi
 
 xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
 python3 - "$lane" "$logs" "${CHAT_ONLY:-false}" <<'PY'

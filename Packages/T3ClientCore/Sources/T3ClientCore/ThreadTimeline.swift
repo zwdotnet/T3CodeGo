@@ -1,5 +1,12 @@
 import Foundation
 
+/// 队列和正在执行的运行可以同时存在。中断始终指向已核实的执行项。
+public struct ThreadControls: Equatable, Sendable {
+    public let canStart: Bool
+    public let activeRunId: RunID?
+    public let archived: Bool
+}
+
 /// 串行应用到一个线程的可见投影。窗口代次随整窗替换而改变，实时追加保留代次。
 public struct ThreadTimeline: Sendable {
     public let windowID = UUID()
@@ -9,6 +16,8 @@ public struct ThreadTimeline: Sendable {
     public private(set) var sequence: UInt64
     public private(set) var synchronized = false
     public private(set) var historyBlocked = false
+    /// 只取本线程的权威用户消息。恢复的缓存前缀与继承行都不能用来确认发件箱。
+    public private(set) var confirmedUserMessageIDs = Set<MessageID>()
     private var boundaries: HistoryBoundaries
     private var latestOrdinal: UInt64?
     private var runs: [String: ThreadRun]
@@ -20,11 +29,28 @@ public struct ThreadTimeline: Sendable {
     public var hasMore: Bool { boundaries.hasMore }
     public var historyCursor: String? { boundaries.cursor }
     public var pendingRequestCount: Int { requests.values.filter { $0.status == "pending" }.count }
-    public var runStatus: String? {
-        let active = runs.values.filter(\.active)
-        let running = active.filter { $0.status != "queued" }
-        return running.max { $0.ordinal < $1.ordinal }?.status
-            ?? active.first?.status ?? runs.values.max { $0.ordinal < $1.ordinal }?.status
+    private var currentRun: ThreadRun? {
+        runs.values.filter(\.interruptible).max { $0.ordinal < $1.ordinal }
+            ?? runs.values.filter { $0.status == "queued" }.min { $0.ordinal < $1.ordinal }
+            ?? runs.values.max { $0.ordinal < $1.ordinal }
+    }
+    public var runStatus: String? { currentRun?.status }
+    public var runUserMessageId: MessageID? { currentRun?.userMessageId }
+
+    public func controls(in shell: ShellSnapshot) -> ThreadControls {
+        guard let thread = shell.threads.first(where: { $0.id == threadId && $0.projectId == projectId }) else {
+            return ThreadControls(canStart: false, activeRunId: nil, archived: true)
+        }
+        let run = currentRun
+        let idle = ["idle", "completed", "failed", "interrupted", "cancelled", "rolled_back"]
+        let canStart = idle.contains(thread.status) && idle.contains(run?.status ?? "idle") &&
+            thread.activeRunId == nil && thread.activityRunStatus == nil &&
+            thread.pendingRuntimeRequest == nil && pendingRequestCount == 0
+        let target = run.flatMap { value -> RunID? in
+            guard value.interruptible, thread.activeRunId == nil || thread.activeRunId == value.id else { return nil }
+            return value.id
+        }
+        return ThreadControls(canStart: canStart, activeRunId: target, archived: false)
     }
 
     public init(snapshot: ThreadBoundedSnapshot, restoring saved: TimelineSlice? = nil) {
@@ -33,11 +59,12 @@ public struct ThreadTimeline: Sendable {
         projectId = projection.thread.projectId
         sequence = snapshot.snapshotSequence
         latestOrdinal = snapshot.latestLocalTurnOrdinal
-        runs = Dictionary(projection.runs.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        runs = Dictionary(projection.runs.map { ($0.id.rawValue, $0) }, uniquingKeysWith: { _, last in last })
         requests = Dictionary(projection.runtimeRequests.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         subagents = Dictionary(projection.subagents.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         rows = projection.readingItems
         boundaries = HistoryBoundaries(rows: rows, cursor: snapshot.historyCursor, hasMore: snapshot.hasMoreHistory)
+        recordUsers(projection.messages, items: projection.visibleTurnItems)
         rows = rows.filter(isVisible).map(decorated)
         // 缓存前缀只能与同序号、尾部完全重合的新投影接合。旧格式、断层或已变化的线程从新窗口开始。
         if let saved, saved.verified, saved.sequence == sequence, snapshot.hasMoreHistory,
@@ -47,6 +74,15 @@ public struct ThreadTimeline: Sendable {
             var cursors = saved.pageCursors
             if let first = projection.readingItems.first { cursors[first.id] = snapshot.historyCursor }
             boundaries = HistoryBoundaries(rows: rows, cursor: saved.cursor, hasMore: saved.hasMore, restored: cursors)
+        }
+    }
+
+    private mutating func recordUsers(_ entries: [ThreadMessage], items: [ProjectedTurnItem]) {
+        for message in entries where message.threadId == threadId && message.role == .user {
+            confirmedUserMessageIDs.insert(message.id)
+        }
+        for entry in items where entry.visibility == .local && entry.item.type == "user_message" {
+            if let id = entry.item.messageId { confirmedUserMessageIDs.insert(id) }
         }
     }
 
@@ -67,7 +103,11 @@ public struct ThreadTimeline: Sendable {
         case .snapshot(let replacement):
             guard replacement.projection.thread.id == threadId,
                   replacement.projection.thread.projectId == projectId else { throw T3Error.threadMismatch }
-            if replacement.snapshotSequence >= sequence { self = Self(snapshot: replacement) }
+            if replacement.snapshotSequence >= sequence {
+                let observed = confirmedUserMessageIDs
+                self = Self(snapshot: replacement)
+                confirmedUserMessageIDs.formUnion(observed)
+            }
         case .event(let incoming, let source, let mutation):
             guard source == nil || source == threadId else { throw T3Error.threadMismatch }
             guard incoming > sequence else { return }
@@ -81,6 +121,7 @@ public struct ThreadTimeline: Sendable {
         case .skipped: break
         case .message(let value):
             guard value.threadId == threadId else { throw T3Error.threadMismatch }
+            if value.role == .user { confirmedUserMessageIDs.insert(value.id) }
             messages[value.id] = value
             if let index = rows.firstIndex(where: { $0.local == true && $0.messageId == value.id }) {
                 rows[index].text = value.text
@@ -93,6 +134,7 @@ public struct ThreadTimeline: Sendable {
             }
         case .item(let item):
             guard item.threadId == threadId else { throw T3Error.threadMismatch }
+            if item.type == "user_message", let id = item.messageId { confirmedUserMessageIDs.insert(id) }
             let projected = ProjectedTurnItem(position: 0, visibility: .local, sourceThreadId: threadId,
                                                sourceItemId: item.id, item: item)
             let row = decorated(ReadingItem(projected))
@@ -100,7 +142,7 @@ public struct ThreadTimeline: Sendable {
             upsert(row)
         case .run(let run):
             guard run.threadId == threadId else { throw T3Error.threadMismatch }
-            runs[run.id] = run
+            runs[run.id.rawValue] = run
             if run.status == "rolled_back" || run.status == "cancelled" { rows = rows.filter(isVisible) }
         case .request(let request):
             requests[request.id] = request
@@ -201,6 +243,7 @@ public struct ThreadTimeline: Sendable {
             if isVisible(row) { older.append(row) }
         }
         try boundaries.advance(page, first: older.first?.id)
+        recordUsers(page.messages ?? [], items: page.items)
         if !replacedPlaceholders.isEmpty { rows.removeAll { replacedPlaceholders.contains($0.id) } }
         for agent in page.subagents ?? [] where agent.threadId == threadId && subagents[agent.id] == nil {
             subagents[agent.id] = agent

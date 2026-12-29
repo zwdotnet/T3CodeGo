@@ -8,7 +8,14 @@ import T3ClientCore
 final class WorkspaceStore: ObservableObject {
     @Published private(set) var directory = ConnectionDirectory()
     @Published private(set) var workspace: CachedWorkspace?
-    @Published private(set) var window: ReadingWindow?
+    @Published private(set) var window: ReadingWindow? {
+        didSet {
+            guard oldValue?.threadId != window?.threadId else { return }
+            if let active, let window {
+                composer.select(DeliveryScope(profile: active, threadId: window.threadId))
+            } else { composer.select(nil) }
+        }
+    }
     @Published private(set) var access: SessionAccess?
     @Published private(set) var issue: T3Error?
     @Published private(set) var changingConnection = false
@@ -21,6 +28,7 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var historyIssue: T3Error?
 
     let service = T3Service()
+    let composer = ComposerStore()
     private let vault = KeychainCredentialVault()
     private let connections: ConnectionStorage
     private let cache: ReadingCache
@@ -72,6 +80,7 @@ final class WorkspaceStore: ObservableObject {
         networkWasDown = down
         guard active != nil, !changingConnection, !suspended else { return }
         if down {
+            composer.disconnect(offline: true)
             offline = true
             access = nil
             cachedWindow = window != nil
@@ -175,6 +184,7 @@ final class WorkspaceStore: ObservableObject {
 
     private func cancelLoad() {
         writeCheckpoint()
+        composer.disconnect(offline: networkWasDown)
         generation = UUID()
         loadTask?.cancel()
         loadTask = nil
@@ -238,6 +248,7 @@ final class WorkspaceStore: ObservableObject {
             try check(request)
         }
         if networkWasDown {
+            composer.disconnect(offline: true)
             access = nil
             offline = true
             cachedWindow = window != nil
@@ -301,6 +312,7 @@ final class WorkspaceStore: ObservableObject {
         }
         let disconnected = networkWasDown || update.phase == .reconnecting
         let nextAccess = disconnected ? nil : update.access
+        let phaseChanged = livePhase != update.phase
         if livePhase != update.phase { livePhase = update.phase }
         if access != nextAccess { access = nextAccess }
         if offline != disconnected { offline = disconnected }
@@ -323,6 +335,12 @@ final class WorkspaceStore: ObservableObject {
             if changedBoundary || window?.slice.sequence != timeline.sequence {
                 window = ReadingWindow(timeline: timeline, position: window?.position ?? .bottom)
                 windowChanged = true
+            }
+            if !disconnected, update.phase == .synchronized, let active, let live, let nextAccess {
+                composer.update(timeline, in: DeliveryScope(profile: active, threadId: timeline.threadId),
+                                shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
+            } else if phaseChanged || changedWindow {
+                composer.disconnect(offline: disconnected)
             }
         } else if window != nil {
             writeCheckpoint()
@@ -416,6 +434,7 @@ final class WorkspaceStore: ObservableObject {
         cachedWindow = window != nil
         switch error {
         case .network, .localNetworkDenied, .transportSecurity, .server:
+            composer.disconnect(offline: true)
             access = nil
             offline = true
         case .readDenied, .environmentChanged, .sessionExpired, .sessionRevoked, .sessionChanged,

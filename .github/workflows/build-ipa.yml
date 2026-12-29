@@ -17,6 +17,10 @@ on:
         description: 模拟器仅复验聊天预览
         type: boolean
         default: false
+      delivery_only:
+        description: 定点验证发件箱、命令和原生输入，设备仍生成完整 IPA
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -62,6 +66,7 @@ jobs:
         shell: bash
         env:
           CHAT_ONLY: ${{ inputs.chat_only }}
+          DELIVERY_ONLY: ${{ inputs.delivery_only }}
         run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
 
       - name: Save build and test evidence

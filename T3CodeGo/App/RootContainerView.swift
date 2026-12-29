@@ -23,7 +23,7 @@ struct RootContainerView: View {
     @State private var preview: PreviewConversation?
 
     private enum Panel: String, Identifiable {
-        case storage, add, pairAgain
+        case storage, outbox, add, pairAgain
         var id: String { rawValue }
     }
 
@@ -77,6 +77,7 @@ struct RootContainerView: View {
         .sheet(item: $panel) { choice in
             switch choice {
             case .storage: StorageCheckView(check: storageCheck)
+            case .outbox: LocalOutboxView(composer: store.composer, directory: store.directory, workspace: store.workspace)
             case .add, .pairAgain:
                 PairingView(store: store, replacing: choice == .pairAgain ? store.active : nil) {
                     preview = nil
@@ -85,7 +86,7 @@ struct RootContainerView: View {
         }
         .alert(item: $removing) { profile in
             Alert(title: Text("移除「\(profile.label)」？"),
-                  message: Text("将删除这台电脑在本机的授权、缓存与阅读位置。电脑端的设备授权可在 Sharing & access 中撤销。"),
+                  message: Text("将删除本机授权、缓存和阅读位置。原草稿和待核对消息保留在“本机发件箱”，仅供查阅。电脑端可在 Sharing & access 撤销授权。"),
                   primaryButton: .destructive(Text("移除")) { Task { await store.remove(profile.id) } },
                   secondaryButton: .cancel(Text("取消")))
         }
@@ -148,6 +149,10 @@ struct RootContainerView: View {
                 .accessibilityIdentifier("sidebar.\(conversation.rawValue)")
             }
             Spacer(minLength: 0)
+            Button { panel = .outbox } label: {
+                Label("本机发件箱", systemImage: "tray").frame(minHeight: 44)
+            }
+            .padding(.horizontal, 12).accessibilityIdentifier("sidebar.outbox")
             Button { panel = .storage } label: {
                 Label("storage.title", systemImage: "internaldrive")
                     .frame(minHeight: 44)
@@ -238,11 +243,16 @@ struct RootContainerView: View {
     @ViewBuilder
     private func workspaceDetail(_ host: ConnectionProfile, openDrawer: (() -> Void)?) -> some View {
         if let project = store.project {
-            Label(store.thread?.worktreePath ?? project.workspaceRoot, systemImage: "folder")
-                .font(.caption).foregroundColor(theme.textSecondary).lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18).padding(.vertical, 8)
-                .accessibilityIdentifier("thread.workspace")
+            HStack {
+                Label(store.thread?.worktreePath ?? project.workspaceRoot, systemImage: "folder")
+                    .truncationMode(.middle).accessibilityIdentifier("thread.workspace")
+                Spacer(minLength: 4)
+                if let selection = store.thread?.modelSelection {
+                    Text(selection.model).accessibilityIdentifier("thread.model")
+                }
+            }
+            .font(.caption).foregroundColor(theme.textSecondary).lineLimit(1)
+            .padding(.horizontal, 18).padding(.vertical, 8)
         }
         if store.offline || store.issue != nil || store.saveFailed {
             HStack {
@@ -273,6 +283,11 @@ struct RootContainerView: View {
                 }
             )
             .id(window.windowID)
+            let address = DeliveryScope(profile: host, threadId: window.threadId)
+            ConversationComposer(store: store.composer, address: address, readOnly: host.requestedAccess == .readOnly,
+                                 runMessage: window.runUserMessageId, theme: theme)
+                .id(address)
+                .disabled(store.changingConnection)
         } else {
             VStack(spacing: 16) {
                 if store.loading || store.changingConnection {

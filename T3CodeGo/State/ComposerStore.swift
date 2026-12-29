@@ -1,0 +1,304 @@
+import Combine
+import Foundation
+import T3ClientCore
+
+protocol ConversationCommands: Sendable {
+    func dispatch(_ message: MessageDispatch, scope: DeliveryScope, windowID: UUID) async throws -> DispatchResult
+    func verify(_ id: MessageID, scope: DeliveryScope, windowID: UUID) async throws -> Bool
+    func interrupt(runId: RunID, scope: DeliveryScope, windowID: UUID) async throws
+}
+
+extension LiveWorkspace: ConversationCommands {}
+
+/// 输入变化只刷新输入栏。磁盘队列在切换线程后继续提交，网络动作随当前选择失效。
+@MainActor
+final class ComposerStore: ObservableObject {
+    enum Availability: Equatable {
+        case syncing, offline, readOnly, archived, busy, ready
+    }
+
+    @Published private(set) var scope: DeliveryScope?
+    @Published private(set) var draft = MessageDraft.empty
+    @Published private(set) var restored = false
+    @Published private(set) var availability = Availability.syncing
+    @Published private(set) var pending: [MessageDispatch] = []
+    @Published private(set) var committing = false
+    @Published private(set) var sending: MessageID?
+    @Published private(set) var submitted = Set<MessageID>()
+    @Published private(set) var checking: MessageID?
+    @Published private(set) var retryable: MessageID?
+    @Published private(set) var delivered: MessageID?
+    @Published private(set) var interruptible: RunID?
+    @Published private(set) var interrupting: RunID?
+    @Published private(set) var issue: T3Error?
+    @Published private(set) var storageIssue = false
+
+    private let storage: DeliveryStore
+    private var disk: Task<Void, Never>?
+    private var unsaved: [DeliveryScope: MessageDraft] = [:]
+    private var observed = Set<MessageID>()
+    private var cleaning = Set<MessageID>()
+    private var selection = UUID()
+    private var generation = UUID()
+    private var channel: (any ConversationCommands)?
+    private var window: UUID?
+    private var sendTask: Task<Void, Never>?
+    private var checkTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
+
+    init(storage: DeliveryStore = DeliveryStore()) { self.storage = storage }
+
+    var canStart: Bool { availability == .ready && restored && !committing && sending == nil && checking == nil }
+    var canSend: Bool { canStart && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var canCheck: Bool { channel != nil && sending == nil && checking == nil && !committing && !storageIssue }
+
+    func select(_ next: DeliveryScope?) {
+        guard next != scope else { return }
+        disconnect()
+        selection = UUID()
+        scope = next
+        restored = false
+        draft = .empty
+        pending = []
+        committing = false
+        issue = nil
+        storageIssue = false
+        delivered = nil
+        observed = []
+        cleaning = []
+        if let next { restore(next) }
+    }
+
+    func disconnect(offline: Bool = false) {
+        generation = UUID()
+        sendTask?.cancel()
+        checkTask?.cancel()
+        stopTask?.cancel()
+        channel = nil
+        window = nil
+        sending = nil
+        submitted = []
+        checking = nil
+        retryable = nil
+        interruptible = nil
+        interrupting = nil
+        availability = offline ? .offline : .syncing
+    }
+
+    func update(_ timeline: ThreadTimeline, in address: DeliveryScope, shell: ShellSnapshot,
+                canOperate: Bool, channel: any ConversationCommands) {
+        guard address == scope, timeline.threadId == address.threadId else { return }
+        if window != timeline.windowID || (self.channel != nil && !canOperate && availability != .readOnly) {
+            disconnect()
+        }
+        self.channel = channel
+        window = timeline.windowID
+        let controls = timeline.controls(in: shell)
+        let next: Availability
+        if !canOperate { next = .readOnly }
+        else if controls.archived { next = .archived }
+        else { next = controls.canStart ? .ready : .busy }
+        if availability != next { availability = next }
+        let run = canOperate ? controls.activeRunId : nil
+        if interruptible != run {
+            stopTask?.cancel()
+            interrupting = nil
+            interruptible = run
+        }
+        if pending.isEmpty && restored { observed = timeline.confirmedUserMessageIDs }
+        else { observed.formUnion(timeline.confirmedUserMessageIDs) }
+        reconcile()
+    }
+
+    private func schedule(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = disk
+        disk = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    func localRecords() async throws -> [LocalDelivery] {
+        await disk?.value
+        return try await storage.allLocalRecords()
+    }
+
+    private func restore(_ address: DeliveryScope) {
+        let token = selection
+        schedule { [self] in
+            do {
+                let local = try await storage.load(address)
+                guard selection == token else { return }
+                draft = unsaved[address] ?? local.draft
+                pending = local.pending
+                restored = true
+                storageIssue = unsaved[address] != nil
+                reconcile()
+            } catch {
+                if selection == token { storageIssue = true }
+            }
+        }
+    }
+
+    func edit(_ text: String, in address: DeliveryScope) {
+        guard scope == address, restored, text != draft.text else { return }
+        draft = MessageDraft(version: draft.version + 1, text: text)
+        unsaved[address] = draft
+        save(draft, in: address)
+    }
+
+    private func save(_ value: MessageDraft, in address: DeliveryScope) {
+        schedule { [self] in
+            guard unsaved[address] == value else { return }
+            do {
+                try await storage.save(value, in: address)
+                if unsaved[address] == value { unsaved[address] = nil }
+                if scope == address && draft == value { storageIssue = false }
+            } catch {
+                if scope == address { storageIssue = true }
+            }
+        }
+    }
+
+    func retryStorage() {
+        guard let scope else { return }
+        if !restored { restore(scope); return }
+        storageIssue = false
+        if let latest = unsaved[scope] { save(latest, in: scope) }
+        reconcile()
+    }
+
+    func submit(in scope: DeliveryScope) {
+        guard scope == self.scope, canSend else { return }
+        committing = true
+        issue = nil
+        let value = draft
+        let token = selection
+        let request = generation
+        schedule { [self] in
+            do {
+                let command = try await storage.enqueue(value, in: scope)
+                if unsaved[scope] == value { unsaved[scope] = nil }
+                guard selection == token else { return }
+                if draft == value { draft = MessageDraft(version: value.version, text: "") }
+                pending.append(command)
+                committing = false
+                storageIssue = false
+                guard generation == request, canStart else { return }
+                send(command, in: scope)
+            } catch {
+                guard selection == token else { return }
+                committing = false
+                storageIssue = true
+            }
+        }
+    }
+
+    func retry(_ id: MessageID) {
+        guard canStart, retryable == id, let scope,
+              let command = pending.first(where: { $0.messageId == id }) else { return }
+        send(command, in: scope)
+    }
+
+    private func send(_ command: MessageDispatch, in address: DeliveryScope) {
+        guard let channel, let window, !observed.contains(command.messageId) else { reconcile(); return }
+        let request = generation
+        let id = command.messageId
+        issue = nil
+        delivered = nil
+        retryable = nil
+        submitted.remove(id)
+        sending = id
+        sendTask = Task { [weak self] in
+            do {
+                let result = try await channel.dispatch(command, scope: address, windowID: window)
+                guard let self, self.generation == request, self.sending == id else { return }
+                self.sending = nil
+                switch result {
+                case .submitted: self.submitted.insert(id)
+                case .confirmed: self.confirm(id, in: address)
+                }
+            } catch {
+                guard let self, self.generation == request, self.sending == id else { return }
+                self.sending = nil
+                self.failed(error)
+            }
+        }
+    }
+
+    func verify(_ id: MessageID) {
+        guard canCheck, let channel, let window, let scope, pending.contains(where: { $0.messageId == id }) else { return }
+        if observed.contains(id) { confirm(id, in: scope); return }
+        let request = generation
+        issue = nil
+        retryable = nil
+        checking = id
+        checkTask = Task { [weak self] in
+            do {
+                let found = try await channel.verify(id, scope: scope, windowID: window)
+                guard let self, self.generation == request, self.checking == id else { return }
+                self.checking = nil
+                if found { self.confirm(id, in: scope) }
+                else { self.retryable = id }
+            } catch {
+                guard let self, self.generation == request, self.checking == id else { return }
+                self.checking = nil
+                self.failed(error)
+            }
+        }
+    }
+
+    private func reconcile() {
+        guard let scope, !storageIssue else { return }
+        for command in pending where observed.contains(command.messageId) { confirm(command.messageId, in: scope) }
+    }
+
+    private func confirm(_ id: MessageID, in address: DeliveryScope) {
+        guard cleaning.insert(id).inserted else { return }
+        observed.insert(id)
+        if sending == id { sending = nil; sendTask?.cancel() }
+        if checking == id { checking = nil; checkTask?.cancel() }
+        if retryable == id { retryable = nil }
+        submitted.remove(id)
+        delivered = id
+        issue = nil
+        let token = selection
+        schedule { [self] in
+            do {
+                try await storage.confirm(id, in: address)
+                guard selection == token else { return }
+                pending.removeAll { $0.messageId == id }
+                cleaning.remove(id)
+            } catch {
+                guard selection == token else { return }
+                cleaning.remove(id)
+                storageIssue = true
+            }
+        }
+    }
+
+    func interrupt(_ run: RunID, in scope: DeliveryScope) {
+        guard scope == self.scope, let channel, let window, run == interruptible, interrupting == nil else { return }
+        let request = generation
+        interrupting = run
+        issue = nil
+        stopTask = Task { [weak self] in
+            // 回执只表示中断请求已提交。按钮等待线程事件给出实际终态。
+            do { try await channel.interrupt(runId: run, scope: scope, windowID: window) }
+            catch {
+                guard let self, self.generation == request, self.interrupting == run else { return }
+                self.interrupting = nil
+                self.failed(error)
+            }
+        }
+    }
+
+    private func failed(_ error: Error) {
+        let problem = error as? T3Error ?? .network
+        if [.operateDenied, .readDenied, .sessionRevoked, .sessionExpired, .sessionChanged, .environmentChanged].contains(problem) {
+            disconnect()
+            availability = .readOnly
+        }
+        issue = problem
+    }
+}

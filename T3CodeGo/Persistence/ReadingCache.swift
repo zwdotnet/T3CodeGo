@@ -40,6 +40,7 @@ struct ReadingWindow {
     let hasMore: Bool
     let slice: TimelineSlice
     let runStatus: String?
+    let runUserMessageId: MessageID?
     let pendingRequests: Int
     var position: ReadingPosition
 
@@ -65,6 +66,7 @@ struct ReadingWindow {
         hasMore = timeline.hasMore
         slice = timeline.slice(limit: LocalCacheDatabase.maxCachedMessagesPerSession)
         runStatus = timeline.runStatus
+        runUserMessageId = timeline.runUserMessageId
         pendingRequests = timeline.pendingRequestCount
         self.position = position.valid(in: rows)
     }
@@ -79,6 +81,7 @@ struct ReadingWindow {
         historyCursor = state.oldestCursor
         hasMore = state.hasMoreRemote
         runStatus = nil
+        runUserMessageId = nil
         pendingRequests = 0
         position = ReadingPosition(pinned: state.isPinnedToBottom, anchor: state.anchorMessageId).valid(in: rows)
     }

@@ -60,6 +60,8 @@ public struct ThreadProjection: Decodable, Sendable {
         messages = try fields.decode([ThreadMessage].self, forKey: .messages)
         visibleTurnItems = try fields.decode([ProjectedTurnItem].self, forKey: .visibleTurnItems)
         runs = try fields.decodeIfPresent([ThreadRun].self, forKey: .runs) ?? []
+        let threadID = thread.id
+        guard runs.allSatisfy({ $0.threadId == threadID }) else { throw T3Error.threadMismatch }
         runtimeRequests = try fields.decodeIfPresent([RuntimeRequest].self, forKey: .runtimeRequests) ?? []
         subagents = try fields.decodeIfPresent([SubagentSummary].self, forKey: .subagents) ?? []
 

@@ -27,6 +27,8 @@ public actor LiveWorkspace {
     private var historyRequest: HistoryRequest?
     private var historyIssue: T3Error?
     private var terminalError: T3Error?
+    private var submitting = Set<CommandID>()
+    private var awaitingReceipt: [CommandID: ReceiptWaiter] = [:]
     private var publishTask: Task<Void, Never>?
     private var retryDelay: Task<Void, Never>?
     private var sink: (@MainActor @Sendable (LiveUpdate) -> Void)?
@@ -102,6 +104,8 @@ public actor LiveWorkspace {
     /// 路径恢复时重新核对会话并从两条流各自已应用的序号续订。
     public func networkRestored() {
         historyRequest = nil
+        phase = .reconnecting
+        access = nil
         retryDelay?.cancel()
         socket?.close()
     }
@@ -134,6 +138,7 @@ public actor LiveWorkspace {
         defer {
             heartbeat.cancel()
             channel.close()
+            for id in Array(awaitingReceipt.keys) { finish(id, with: .failure(.network)) }
             epoch = UUID()
             socket = nil
             historyRequest = nil
@@ -199,6 +204,13 @@ public actor LiveWorkspace {
             try await channel.send(JSONEncoder().encode(RPCControl("Pong")))
             return
         case .pong: awaitingPong = false; return
+        case .receipt(let id, let response):
+            if case .failure(.operateDenied) = response, let access {
+                self.access = SessionAccess(canOperate: false, kind: access.kind)
+                queuePublication()
+            }
+            finish(id, with: response)
+            return
         case .exit(_, let error): throw error ?? T3Error.network
         case .shell(let id, let values):
             requestID = id
@@ -264,9 +276,10 @@ public actor LiveWorkspace {
             }
         }
         do {
-            let page = try await session.history(request)
+            let result = try await session.history(request)
             guard epoch == connection, historyRequest == request, !Task.isCancelled else { return }
-            try timeline?.prepend(page, for: request)
+            observe(result.access)
+            try timeline?.prepend(result.page, for: request)
         } catch is CancellationError {
             return
         } catch {
@@ -295,5 +308,142 @@ public actor LiveWorkspace {
         let update = LiveUpdate(phase: phase, access: access, shell: shell, timeline: timeline,
                                 loadingHistory: historyRequest != nil, historyIssue: historyIssue)
         await sink?(update)
+    }
+}
+
+extension LiveWorkspace {
+    private struct ReceiptWaiter {
+        let completion: CheckedContinuation<UInt64, Error>
+        let sender: Task<Void, Never>
+        let deadline: Task<Void, Never>
+    }
+
+    /// 只有显式操作才发送命令。重连循环只续订两个读流。
+    public func dispatch(_ message: MessageDispatch, scope: DeliveryScope, windowID: UUID) async throws -> DispatchResult {
+        guard message.threadId == scope.threadId else { throw T3Error.threadMismatch }
+        guard submitting.insert(message.commandId).inserted else { throw T3Error.threadBusy }
+        defer { submitting.remove(message.commandId) }
+        let connection = epoch
+        let fresh = try await checkedSnapshot(scope, windowID, connection)
+        let current = try selected(scope, windowID, connection)
+        if fresh.confirmedUserMessageIDs.contains(message.messageId) || current.confirmedUserMessageIDs.contains(message.messageId) {
+            return .confirmed
+        }
+        guard current.controls(in: shell).canStart, fresh.controls(in: shell).canStart else { throw T3Error.threadBusy }
+        let sequence = try await transmit(message, id: message.commandId, connection: connection)
+        return .submitted(sequence: sequence)
+    }
+
+    /// 主动核对时从在线首窗取新游标，避免跳过已经从缓存恢复的历史前缀。
+    public func verify(_ id: MessageID, scope: DeliveryScope, windowID: UUID) async throws -> Bool {
+        let connection = epoch
+        var history = try await checkedSnapshot(scope, windowID, connection)
+        while true {
+            let current = try selected(scope, windowID, connection)
+            if current.confirmedUserMessageIDs.contains(id) || history.confirmedUserMessageIDs.contains(id) { return true }
+            guard let request = history.nextPage else { return false }
+            do {
+                let page = try await session.history(request)
+                _ = try selected(scope, windowID, connection)
+                observe(page.access)
+                try history.prepend(page.page, for: request)
+            } catch {
+                revokeIfNeeded(error, connection)
+                throw error
+            }
+        }
+    }
+
+    public func interrupt(runId: RunID, scope: DeliveryScope, windowID: UUID) async throws {
+        let connection = epoch
+        let fresh = try await checkedSnapshot(scope, windowID, connection)
+        let current = try selected(scope, windowID, connection)
+        guard current.controls(in: shell).activeRunId == runId, fresh.controls(in: shell).activeRunId == runId else {
+            throw T3Error.runChanged
+        }
+        let command = RunInterrupt(commandId: CommandID(UUID().uuidString)!, threadId: scope.threadId, runId: runId)
+        _ = try await transmit(command, id: command.commandId, connection: connection)
+    }
+
+    private func selected(_ scope: DeliveryScope, _ windowID: UUID, _ connection: UUID) throws -> ThreadTimeline {
+        try Task.checkCancellation()
+        guard epoch == connection, phase == .synchronized, socket != nil, terminalError == nil else { throw T3Error.network }
+        guard scope == DeliveryScope(profile: session.profile, threadId: scope.threadId),
+              let timeline, timeline.threadId == scope.threadId, timeline.windowID == windowID,
+              timeline.synchronized else { throw T3Error.threadMismatch }
+        return timeline
+    }
+
+    private func checkedSnapshot(_ scope: DeliveryScope, _ windowID: UUID, _ connection: UUID) async throws -> ThreadTimeline {
+        _ = try selected(scope, windowID, connection)
+        guard let listing = shell.thread(scope.threadId) else { throw T3Error.threadUnavailable }
+        do {
+            // HTTP 重新核对来源、授权身份、权限和目标运行。等待期间实时订阅仍可推进。
+            let result = try await session.thread(listing)
+            _ = try selected(scope, windowID, connection)
+            observe(result.access)
+            return ThreadTimeline(snapshot: result.snapshot)
+        } catch {
+            revokeIfNeeded(error, connection)
+            throw error
+        }
+    }
+
+    private func observe(_ current: SessionAccess) {
+        // 同一条连接只可降权。重新签票并完成订阅后才重新启用写入口。
+        if !current.canOperate, access?.canOperate == true {
+            access = current
+            queuePublication()
+        }
+    }
+
+    private func revokeIfNeeded(_ error: Error, _ connection: UUID) {
+        guard connection == epoch, let problem = error as? T3Error else { return }
+        switch problem {
+        case .sessionRevoked, .readDenied, .sessionChanged, .environmentChanged, .sessionExpired,
+             .keychain, .redirect, .proofRejected, .unsupportedVersion:
+            access = nil
+            terminalError = problem
+            socket?.close()
+        default: break
+        }
+    }
+
+    private func transmit<Command: RPCPayload>(_ command: Command, id: CommandID, connection: UUID) async throws -> UInt64 {
+        try Task.checkCancellation()
+        guard access?.canOperate == true else { throw T3Error.operateDenied }
+        guard let socket, connection == epoch, phase == .synchronized else { throw T3Error.network }
+        let frame = try routes.start(.command(id), command)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let sender = Task {
+                    do {
+                        try Task.checkCancellation()
+                        try await socket.send(frame)
+                    } catch {
+                        if !Task.isCancelled { finish(id, with: .failure(.network)) }
+                    }
+                }
+                let deadline = Task {
+                    do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
+                    finish(id, with: .failure(.network))
+                }
+                awaitingReceipt[id] = ReceiptWaiter(completion: continuation, sender: sender, deadline: deadline)
+            }
+        } onCancel: {
+            Task { await self.cancelCommand(id, connection: connection) }
+        }
+    }
+
+    private func cancelCommand(_ id: CommandID, connection: UUID) {
+        if connection == epoch { finish(id, with: .failure(.network)) }
+    }
+
+    private func finish(_ id: CommandID, with result: Result<UInt64, T3Error>) {
+        guard let waiter = awaitingReceipt.removeValue(forKey: id) else { return }
+        routes.retire(id)
+        waiter.deadline.cancel()
+        waiter.sender.cancel()
+        waiter.completion.resume(with: result.mapError { $0 as Error })
     }
 }
