@@ -48,8 +48,12 @@ final class ComposerStore: ObservableObject {
 
     init(storage: DeliveryStore = DeliveryStore()) { self.storage = storage }
 
-    var canStart: Bool { availability == .ready && restored && !committing && sending == nil && checking == nil }
-    var canSend: Bool { canStart && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var available: Bool { restored && !committing && sending == nil && checking == nil }
+    private var hasText: Bool { !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var queueAvailable: Bool { availability == .busy && interruptible != nil && interrupting == nil && available }
+    var canStart: Bool { availability == .ready && available }
+    var canSend: Bool { canStart && hasText }
+    var canQueue: Bool { queueAvailable && hasText }
     var canCheck: Bool { channel != nil && sending == nil && checking == nil && !committing && !storageIssue }
 
     func select(_ next: DeliveryScope?) {
@@ -170,6 +174,15 @@ final class ComposerStore: ObservableObject {
 
     func submit(in scope: DeliveryScope) {
         guard scope == self.scope, canSend else { return }
+        commit(in: scope, after: nil)
+    }
+
+    func queue(in scope: DeliveryScope, after run: RunID) {
+        guard scope == self.scope, canQueue, run == interruptible else { return }
+        commit(in: scope, after: run)
+    }
+
+    private func commit(in scope: DeliveryScope, after run: RunID?) {
         committing = true
         issue = nil
         let value = draft
@@ -177,14 +190,15 @@ final class ComposerStore: ObservableObject {
         let request = generation
         schedule { [self] in
             do {
-                let command = try await storage.enqueue(value, in: scope)
+                let mode: MessageDispatch.DispatchMode.Kind = run == nil ? .startImmediately : .queueAfterActive
+                let command = try await storage.enqueue(value, in: scope, mode: mode)
                 if unsaved[scope] == value { unsaved[scope] = nil }
                 guard selection == token else { return }
                 if draft == value { draft = MessageDraft(version: value.version, text: "") }
                 pending.append(command)
                 committing = false
                 storageIssue = false
-                guard generation == request, canStart else { return }
+                guard generation == request, interruptible == run, canDispatch(command) else { return }
                 send(command, in: scope)
             } catch {
                 guard selection == token else { return }
@@ -194,9 +208,13 @@ final class ComposerStore: ObservableObject {
         }
     }
 
+    func canDispatch(_ command: MessageDispatch) -> Bool {
+        command.dispatchMode.type == .queueAfterActive ? queueAvailable : canStart
+    }
+
     func retry(_ id: MessageID) {
-        guard canStart, retryable == id, let scope,
-              let command = pending.first(where: { $0.messageId == id }) else { return }
+        guard retryable == id, let scope,
+              let command = pending.first(where: { $0.messageId == id }), canDispatch(command) else { return }
         send(command, in: scope)
     }
 

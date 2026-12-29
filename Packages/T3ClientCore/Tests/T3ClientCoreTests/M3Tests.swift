@@ -143,7 +143,7 @@ private actor DeliveryHost: HTTPTransport {
     }
 }
 
-private struct SubscriptionOnlySocket: RPCSocket {
+struct SubscriptionOnlySocket: RPCSocket {
     private let incoming = AsyncStream<Data>.makeStream()
 
     func send(_ data: Data) async throws {

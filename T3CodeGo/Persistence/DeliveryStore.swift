@@ -83,13 +83,14 @@ actor DeliveryStore {
     }
 
     /// 先确保有可恢复的编辑版本。发件箱插入、消费版本推进和清空相应正文同成败。
-    func enqueue(_ draft: MessageDraft, in scope: DeliveryScope) throws -> MessageDispatch {
+    func enqueue(_ draft: MessageDraft, in scope: DeliveryScope,
+                 mode: MessageDispatch.DispatchMode.Kind = .startImmediately) throws -> MessageDispatch {
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw T3Error.storage }
         try save(draft, in: scope)
         let db = try database()
         let identity = try key(scope)
         let command = MessageDispatch(commandId: CommandID(UUID().uuidString)!, threadId: scope.threadId,
-                                      messageId: MessageID(UUID().uuidString)!, text: draft.text)
+                                      messageId: MessageID(UUID().uuidString)!, text: draft.text, mode: mode)
         let payload = try JSONEncoder().encode(command)
         try db.transaction {
             try db.query("""

@@ -72,6 +72,7 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
     public let attachments: [Attachment]
     public let modelSelection: ModelSelection?
     public let deliveryIntent: DeliveryIntent?
+    public let explicitQueue: Bool?
     public let dispatchMode: DispatchMode
 
     public init(commandId: CommandID, threadId: ThreadID, messageId: MessageID, text: String,
@@ -86,6 +87,7 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
         attachments = []
         modelSelection = nil
         deliveryIntent = nil
+        explicitQueue = mode == .queueAfterActive ? true : nil
         dispatchMode = DispatchMode(type: mode)
     }
 }

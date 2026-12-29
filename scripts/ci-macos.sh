@@ -42,7 +42,11 @@ if [[ "$lane" == device ]]; then
     configs=(debug release)
     package_test=(swift test --package-path Packages/T3ClientCore -Xswiftc -warnings-as-errors)
     expected='(1[7-9]|[2-9][0-9]|[1-9][0-9]{2,})'
-    if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
+    if [[ "${INTERACTION_ONLY:-false}" == true ]]; then
+        configs=(release)
+        package_test+=(--filter M4Tests)
+        expected=5
+    elif [[ "${DELIVERY_ONLY:-false}" == true ]]; then
         configs=(release)
         if [[ -n "${DELIVERY_CASE:-}" ]]; then
             [[ "$DELIVERY_CASE" =~ ^test[A-Za-z0-9_]+$ ]]
@@ -139,6 +143,7 @@ echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 suites=(T3CodeGoTests T3CodeGoUITests)
 if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
+if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 for suite in "${suites[@]}"; do
     selected="$suite"
     if [[ "$suite" == T3CodeGoUITests ]]; then
@@ -146,7 +151,10 @@ for suite in "${suites[@]}"; do
         printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"
     fi
     selections=(-only-testing:"$selected")
-    if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
+    if [[ "${INTERACTION_ONLY:-false}" == true ]]; then
+        selected="interactions"
+        selections=(-only-testing:T3CodeGoTests/InteractionTests)
+    elif [[ "${DELIVERY_ONLY:-false}" == true ]]; then
         selected="delivery-$lane"
         selections=(-only-testing:T3CodeGoTests/ComposerInputTests)
         if [[ "$lane" == iphone ]]; then selections+=(-only-testing:T3CodeGoTests/DeliveryTests); fi
@@ -167,7 +175,7 @@ from textwrap import dedent
 
 summary = json.loads(Path(sys.argv[1]).read_text())
 expected = {'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
-            'delivery-iphone': 6, 'delivery-ipad': 1}[sys.argv[2]]
+            'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3}[sys.argv[2]]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
 if sys.argv[2].startswith('T3CodeGoUITests'):
@@ -179,6 +187,7 @@ if sys.argv[2].startswith('T3CodeGoUITests'):
 PY
 done
 
+if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
     grep -F "M3_INPUT $lane " "$logs/T3CodeGoTests.log"
     exit 0

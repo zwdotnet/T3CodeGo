@@ -5,6 +5,7 @@ public struct ThreadControls: Equatable, Sendable {
     public let canStart: Bool
     public let activeRunId: RunID?
     public let archived: Bool
+    public var canQueue: Bool { !archived && activeRunId != nil }
 }
 
 /// 串行应用到一个线程的可见投影。窗口代次随整窗替换而改变，实时追加保留代次。
@@ -22,6 +23,10 @@ public struct ThreadTimeline: Sendable {
     private var latestOrdinal: UInt64?
     private var runs: [String: ThreadRun]
     private var requests: [String: RuntimeRequest]
+    private var forms: [TurnItemID: RequestForm] = [:]
+    private var queuedUsers: [MessageID: ThreadMessage] = [:]
+    private var verifiedThrough: [InteractionID: UInt64] = [:]
+    public private(set) var interactionRevision: UInt64 = 0
     private var subagents: [String: SubagentSummary]
     private var deferredItems: [String: ReadingItem] = [:]
     private var messages: [MessageID: ThreadMessage] = [:]
@@ -29,6 +34,30 @@ public struct ThreadTimeline: Sendable {
     public var hasMore: Bool { boundaries.hasMore }
     public var historyCursor: String? { boundaries.cursor }
     public var pendingRequestCount: Int { requests.values.filter { $0.status == "pending" }.count }
+    public var queuedMessages: [QueuedMessage] {
+        runs.values.filter { $0.status == "queued" }.sorted { left, right in
+            let a = left.queuePosition.flatMap(UInt64.init(exactly:)) ?? left.ordinal
+            let b = right.queuePosition.flatMap(UInt64.init(exactly:)) ?? right.ordinal
+            return (a, left.ordinal, left.id.rawValue) < (b, right.ordinal, right.id.rawValue)
+        }.map { run in
+            QueuedMessage(run: run, message: run.userMessageId.flatMap { queuedUsers[$0] })
+        }
+    }
+
+    public var pendingRequests: [PendingRequest] {
+        requests.values.filter { $0.status == "pending" }.map { request in
+            let matches = forms.values.filter { $0.matches(request) }
+            return PendingRequest(threadId: threadId, request: request, form: matches.count == 1 ? matches.first : nil)
+        }.sorted { ($0.form?.ordinal ?? .max, $0.id) < ($1.form?.ordinal ?? .max, $1.id) }
+    }
+
+    public func requestStatus(_ id: String) -> String? { requests[id]?.status }
+    public func runStatus(_ id: RunID) -> String? { runs[id.rawValue]?.status }
+
+    public var missingInteractionDetails: Bool {
+        pendingRequests.contains { $0.form == nil && ["live", "message"].contains($0.request.responseCapability?.type ?? "") } ||
+            queuedMessages.contains { $0.text == nil }
+    }
     private var currentRun: ThreadRun? {
         runs.values.filter(\.interruptible).max { $0.ordinal < $1.ordinal }
             ?? runs.values.filter { $0.status == "queued" }.min { $0.ordinal < $1.ordinal }
@@ -64,6 +93,7 @@ public struct ThreadTimeline: Sendable {
         subagents = Dictionary(projection.subagents.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         rows = projection.readingItems
         boundaries = HistoryBoundaries(rows: rows, cursor: snapshot.historyCursor, hasMore: snapshot.hasMoreHistory)
+        for form in projection.requestForms where requests[form.requestId]?.finished != true { forms[form.id] = form }
         recordUsers(projection.messages, items: projection.visibleTurnItems)
         rows = rows.filter(isVisible).map(decorated)
         // 缓存前缀只能与同序号、尾部完全重合的新投影接合。旧格式、断层或已变化的线程从新窗口开始。
@@ -80,9 +110,15 @@ public struct ThreadTimeline: Sendable {
     private mutating func recordUsers(_ entries: [ThreadMessage], items: [ProjectedTurnItem]) {
         for message in entries where message.threadId == threadId && message.role == .user {
             confirmedUserMessageIDs.insert(message.id)
+            if let id = message.runId, runs[id]?.status == "queued", queuedUsers[message.id] == nil {
+                queuedUsers[message.id] = message
+            }
         }
-        for entry in items where entry.visibility == .local && entry.item.type == "user_message" {
-            if let id = entry.item.messageId { confirmedUserMessageIDs.insert(id) }
+        for entry in items where entry.visibility == .local {
+            if entry.item.type == "user_message", let id = entry.item.messageId { confirmedUserMessageIDs.insert(id) }
+            if let form = entry.item.requestForm, requests[form.requestId]?.finished != true, forms[form.id] == nil {
+                forms[form.id] = form
+            }
         }
     }
 
@@ -105,23 +141,37 @@ public struct ThreadTimeline: Sendable {
                   replacement.projection.thread.projectId == projectId else { throw T3Error.threadMismatch }
             if replacement.snapshotSequence >= sequence {
                 let observed = confirmedUserMessageIDs
+                let finished = requests.filter { $0.value.finished }
+                let verified = verifiedThrough
+                let previous = self
                 self = Self(snapshot: replacement)
                 confirmedUserMessageIDs.formUnion(observed)
+                requests.merge(finished) { _, terminal in terminal }
+                // HTTP 定点核对可能已看到订阅下一帧之后的状态。
+                for (target, watermark) in verified where watermark > sequence {
+                    updateInteraction(target, from: previous, through: watermark)
+                }
+                rows = rows.map(decorated)
             }
         case .event(let incoming, let source, let mutation):
             guard source == nil || source == threadId else { throw T3Error.threadMismatch }
             guard incoming > sequence else { return }
-            try merge(mutation)
+            let applied = mutation.target.flatMap { verifiedThrough[$0] } ?? 0
+            if incoming > applied { try merge(mutation, at: incoming) }
             sequence = incoming
+            if !verifiedThrough.isEmpty { verifiedThrough = verifiedThrough.filter { $0.value > incoming } }
         }
     }
 
-    private mutating func merge(_ mutation: ThreadChange.Mutation) throws {
+    private mutating func merge(_ mutation: ThreadChange.Mutation, at incoming: UInt64) throws {
         switch mutation {
         case .skipped: break
         case .message(let value):
             guard value.threadId == threadId else { throw T3Error.threadMismatch }
-            if value.role == .user { confirmedUserMessageIDs.insert(value.id) }
+            if value.role == .user {
+                confirmedUserMessageIDs.insert(value.id)
+                if let id = value.runId, runs[id] == nil || runs[id]?.status == "queued" { queuedUsers[value.id] = value }
+            }
             messages[value.id] = value
             if let index = rows.firstIndex(where: { $0.local == true && $0.messageId == value.id }) {
                 rows[index].text = value.text
@@ -134,20 +184,27 @@ public struct ThreadTimeline: Sendable {
             }
         case .item(let item):
             guard item.threadId == threadId else { throw T3Error.threadMismatch }
+            if let id = item.requestId, requests[id]?.finished != true, incoming > verifiedThrough[.request(id)] ?? 0 {
+                forms[item.id] = item.requestForm
+            }
             if item.type == "user_message", let id = item.messageId { confirmedUserMessageIDs.insert(id) }
             let projected = ProjectedTurnItem(position: 0, visibility: .local, sourceThreadId: threadId,
                                                sourceItemId: item.id, item: item)
-            let row = decorated(ReadingItem(projected))
+            var row = decorated(ReadingItem(projected))
+            if let messageId = row.messageId, let queued = queuedUsers[messageId] { row.text = queued.text }
             if let id = row.messageId { messages[id] = nil }
             upsert(row)
         case .run(let run):
             guard run.threadId == threadId else { throw T3Error.threadMismatch }
             runs[run.id.rawValue] = run
+            if run.status != "queued", let id = run.userMessageId { queuedUsers[id] = nil }
             if run.status == "rolled_back" || run.status == "cancelled" { rows = rows.filter(isVisible) }
         case .request(let request):
+            guard requests[request.id]?.finished != true else { return }
             requests[request.id] = request
+            if request.finished { forms = forms.filter { $0.value.requestId != request.id } }
             for index in rows.indices where rows[index].local == true && rows[index].requestId == request.id {
-                rows[index].status = request.status
+                rows[index] = decorated(rows[index])
             }
         case .subagent(let agent):
             guard agent.threadId == threadId else { throw T3Error.threadMismatch }
@@ -161,13 +218,19 @@ public struct ThreadTimeline: Sendable {
     private func isVisible(_ row: ReadingItem) -> Bool {
         guard row.local == true, let id = row.runId, let run = runs[id] else { return true }
         if run.status == "rolled_back" { return false }
-        return run.status != "cancelled" || row.queuedInput != true
+        if run.status == "cancelled" {
+            return row.queuedInput != true && !(row.queuedInput == nil && row.messageId != nil && row.messageId == run.userMessageId)
+        }
+        return true
     }
 
     private func decorated(_ row: ReadingItem) -> ReadingItem {
         guard row.local == true else { return row }
         var result = row
-        if let id = row.requestId, let request = requests[id] { result.status = request.status }
+        if let id = row.requestId, let request = requests[id] {
+            result.status = request.status
+            result.decision = request.decision
+        }
         if let id = row.subagentId, let agent = subagents[id] {
             result.status = agent.status
             if result.text.isEmpty { result.text = agent.title ?? "" }
@@ -261,5 +324,54 @@ public struct ThreadTimeline: Sendable {
             deferredItems[row.id] = nil
         }
         rows.insert(contentsOf: older.map(decorated), at: 0)
+    }
+}
+
+extension ThreadTimeline {
+    /// 核对只替换对应的运行或请求，不推进订阅序号，不重置历史位置或其他流式正文。
+    mutating func reconcileInteractions(from snapshot: ThreadTimeline, targets: Set<InteractionID>) {
+        guard snapshot.threadId == threadId, snapshot.projectId == projectId, snapshot.sequence >= sequence else { return }
+        for target in targets { updateInteraction(target, from: snapshot, through: snapshot.sequence) }
+    }
+
+    private mutating func updateInteraction(_ target: InteractionID, from fresh: ThreadTimeline, through watermark: UInt64) {
+        switch target {
+        case .queue(let id):
+            guard let run = fresh.runs[id.rawValue] else { return }
+            runs[id.rawValue] = run
+            if let messageId = run.userMessageId {
+                let message = fresh.queuedUsers[messageId]
+                queuedUsers[messageId] = message
+                if let message {
+                    confirmedUserMessageIDs.insert(messageId)
+                    for index in rows.indices where rows[index].local == true && rows[index].messageId == messageId {
+                        rows[index].text = message.text
+                    }
+                }
+            }
+            if run.status == "cancelled" || run.status == "rolled_back" { rows = rows.filter(isVisible) }
+        case .request(let id):
+            guard let request = fresh.requests[id], requests[id]?.finished != true else { return }
+            requests[id] = request
+            forms = forms.filter { $0.value.requestId != id }
+            for form in fresh.forms.values where form.requestId == id { forms[form.id] = form }
+            for index in rows.indices where rows[index].local == true && rows[index].requestId == id {
+                rows[index] = decorated(rows[index])
+            }
+        }
+        verifiedThrough[target] = watermark > sequence ? watermark : nil
+        interactionRevision &+= 1
+    }
+}
+
+private extension ThreadChange.Mutation {
+    var target: InteractionID? {
+        switch self {
+        case .request(let request): return .request(request.id)
+        case .run(let run): return .queue(run.id)
+        case .message(let message) where message.role == .user:
+            return message.runId.flatMap(RunID.init).map(InteractionID.queue)
+        default: return nil
+        }
     }
 }

@@ -23,7 +23,7 @@ struct RootContainerView: View {
     @State private var preview: PreviewConversation?
 
     private enum Panel: String, Identifiable {
-        case storage, outbox, add, pairAgain
+        case storage, outbox, add, pairAgain, requests, queue
         var id: String { rawValue }
     }
 
@@ -78,6 +78,8 @@ struct RootContainerView: View {
             switch choice {
             case .storage: StorageCheckView(check: storageCheck)
             case .outbox: LocalOutboxView(composer: store.composer, directory: store.directory, workspace: store.workspace)
+            case .requests, .queue:
+                InteractionPanel(store: store.interactions, showsQueue: choice == .queue)
             case .add, .pairAgain:
                 PairingView(store: store, replacing: choice == .pairAgain ? store.active : nil) {
                     preview = nil
@@ -284,6 +286,7 @@ struct RootContainerView: View {
             )
             .id(window.windowID)
             let address = DeliveryScope(profile: host, threadId: window.threadId)
+            InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
             ConversationComposer(store: store.composer, address: address, readOnly: host.requestedAccess == .readOnly,
                                  runMessage: window.runUserMessageId, theme: theme)
                 .id(address)

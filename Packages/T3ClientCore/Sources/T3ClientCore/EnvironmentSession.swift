@@ -34,6 +34,23 @@ public actor EnvironmentSession {
         return (snapshot, access)
     }
 
+    /// 首窗截断目标时才读取详情。详情可以没有分页字段。
+    func detail(_ thread: ThreadListing) async throws -> (snapshot: ThreadBoundedSnapshot, access: SessionAccess) {
+        let (detail, access): (ThreadDetail, SessionAccess) = try await read(.detail(thread.id))
+        let snapshot = detail.snapshot
+        guard snapshot.projection.thread.id == thread.id,
+              snapshot.projection.thread.projectId == thread.projectId else { throw T3Error.threadMismatch }
+        return (snapshot, access)
+    }
+
+    private struct ThreadDetail: Decodable {
+        let snapshot: ThreadBoundedSnapshot
+
+        init(from decoder: Decoder) throws {
+            snapshot = try ThreadBoundedSnapshot(from: decoder, stream: true)
+        }
+    }
+
     func history(_ request: HistoryRequest) async throws -> (page: ThreadHistoryPage, access: SessionAccess) {
         try await read(.history(request.threadId, request.cursor))
     }

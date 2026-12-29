@@ -28,6 +28,7 @@ public actor LiveWorkspace {
     private var historyIssue: T3Error?
     private var terminalError: T3Error?
     private var submitting = Set<CommandID>()
+    private var interacting = Set<InteractionID>()
     private var awaitingReceipt: [CommandID: ReceiptWaiter] = [:]
     private var publishTask: Task<Void, Never>?
     private var retryDelay: Task<Void, Never>?
@@ -324,12 +325,20 @@ extension LiveWorkspace {
         guard submitting.insert(message.commandId).inserted else { throw T3Error.threadBusy }
         defer { submitting.remove(message.commandId) }
         let connection = epoch
+        let originalRun = try selected(scope, windowID, connection).controls(in: shell).activeRunId
         let fresh = try await checkedSnapshot(scope, windowID, connection)
         let current = try selected(scope, windowID, connection)
         if fresh.confirmedUserMessageIDs.contains(message.messageId) || current.confirmedUserMessageIDs.contains(message.messageId) {
             return .confirmed
         }
-        guard current.controls(in: shell).canStart, fresh.controls(in: shell).canStart else { throw T3Error.threadBusy }
+        let liveControls = current.controls(in: shell)
+        let freshControls = fresh.controls(in: shell)
+        if message.dispatchMode.type == .queueAfterActive {
+            guard message.deliveryIntent == nil, liveControls.canQueue, originalRun == liveControls.activeRunId,
+                  freshControls.activeRunId == liveControls.activeRunId else { throw T3Error.runChanged }
+        } else {
+            guard liveControls.canStart, freshControls.canStart else { throw T3Error.threadBusy }
+        }
         let sequence = try await transmit(message, id: message.commandId, connection: connection)
         return .submitted(sequence: sequence)
     }
@@ -374,12 +383,13 @@ extension LiveWorkspace {
         return timeline
     }
 
-    private func checkedSnapshot(_ scope: DeliveryScope, _ windowID: UUID, _ connection: UUID) async throws -> ThreadTimeline {
+    private func checkedSnapshot(_ scope: DeliveryScope, _ windowID: UUID, _ connection: UUID,
+                                 detail: Bool = false) async throws -> ThreadTimeline {
         _ = try selected(scope, windowID, connection)
         guard let listing = shell.thread(scope.threadId) else { throw T3Error.threadUnavailable }
         do {
             // HTTP 重新核对来源、授权身份、权限和目标运行。等待期间实时订阅仍可推进。
-            let result = try await session.thread(listing)
+            let result = try await detail ? session.detail(listing) : session.thread(listing)
             _ = try selected(scope, windowID, connection)
             observe(result.access)
             return ThreadTimeline(snapshot: result.snapshot)
@@ -387,6 +397,50 @@ extension LiveWorkspace {
             revokeIfNeeded(error, connection)
             throw error
         }
+    }
+
+    public func perform(_ command: InteractionCommand, scope: DeliveryScope, windowID: UUID) async throws {
+        let connection = epoch
+        let initial = try selected(scope, windowID, connection)
+        guard command.threadId == scope.threadId else { throw T3Error.threadMismatch }
+        guard access?.canOperate == true else { throw T3Error.operateDenied }
+        guard interacting.insert(command.target).inserted else { throw T3Error.interactionPending }
+        defer { interacting.remove(command.target) }
+        guard initial.matches(command, in: shell) else { throw command.conflict }
+        let fresh = try await interactionSnapshot([command.target], scope: scope, windowID: windowID, connection: connection)
+        let current = try selected(scope, windowID, connection)
+        guard current.matches(command, in: shell), fresh.matches(command, in: shell) else {
+            timeline?.reconcileInteractions(from: fresh, targets: [command.target])
+            queuePublication()
+            throw command.conflict
+        }
+        // 回执不关闭卡片，只有目标自身的权威事件或核对结果可以改变它。
+        _ = try await transmit(command, id: command.commandId, connection: connection)
+    }
+
+    public func checkInteractions(_ targets: Set<InteractionID>, scope: DeliveryScope,
+                                  windowID: UUID) async throws -> ThreadTimeline {
+        let connection = epoch
+        let fresh = try await interactionSnapshot(targets, scope: scope, windowID: windowID, connection: connection)
+        let selectedTargets = targets.union(fresh.openInteractions)
+        timeline?.reconcileInteractions(from: fresh, targets: selectedTargets)
+        queuePublication()
+        let current = try selected(scope, windowID, connection)
+        guard targets.allSatisfy(fresh.containsInteraction), fresh.sequence >= current.sequence else {
+            throw T3Error.interactionUnknown
+        }
+        return current
+    }
+
+    private func interactionSnapshot(_ targets: Set<InteractionID>, scope: DeliveryScope, windowID: UUID,
+                                     connection: UUID) async throws -> ThreadTimeline {
+        let first = try await checkedSnapshot(scope, windowID, connection)
+        let truncated = targets.contains { !first.containsInteraction($0) }
+        let missingRequest = shell.thread(scope.threadId)?.pendingRuntimeRequest != nil && first.pendingRequestCount == 0
+        if truncated || missingRequest || first.missingInteractionDetails {
+            return try await checkedSnapshot(scope, windowID, connection, detail: true)
+        }
+        return first
     }
 
     private func observe(_ current: SessionAccess) {

@@ -6,15 +6,30 @@ struct ThreadRun: Decodable, Sendable {
     let userMessageId: MessageID?
     let ordinal: UInt64
     let status: String
+    let queuePosition: Int?
+    let queueHeld: Bool?
 
     var active: Bool { status == "queued" || interruptible }
     var interruptible: Bool { ["preparing", "starting", "running", "waiting"].contains(status) }
 }
 
-struct RuntimeRequest: Decodable, Sendable {
+struct RuntimeRequest: Decodable, Equatable, Sendable {
+    struct Capability: Decodable, Equatable, Sendable {
+        let type: String
+        let providerSessionId: String?
+        let supportsFeedback: Bool?
+        let reason: String?
+    }
+
     let id: String
+    let nodeId: String?
+    let providerTurnId: String?
     let kind: String
     let status: String
+    let decision: String?
+    let responseCapability: Capability?
+
+    var finished: Bool { ["resolved", "expired", "cancelled"].contains(status) }
 }
 
 struct SubagentSummary: Decodable, Sendable {

@@ -48,10 +48,11 @@ public struct ThreadProjection: Decodable, Sendable {
     public let visibleTurnItems: [ProjectedTurnItem]
     let runs: [ThreadRun]
     let runtimeRequests: [RuntimeRequest]
+    let requestForms: [RequestForm]
     let subagents: [SubagentSummary]
 
     private enum CodingKeys: CodingKey {
-        case thread, messages, visibleTurnItems, runs, runtimeRequests, subagents
+        case thread, messages, turnItems, visibleTurnItems, runs, runtimeRequests, subagents
     }
 
     public init(from decoder: Decoder) throws {
@@ -63,6 +64,11 @@ public struct ThreadProjection: Decodable, Sendable {
         let threadID = thread.id
         guard runs.allSatisfy({ $0.threadId == threadID }) else { throw T3Error.threadMismatch }
         runtimeRequests = try fields.decodeIfPresent([RuntimeRequest].self, forKey: .runtimeRequests) ?? []
+        guard Set(runtimeRequests.map(\.id)).count == runtimeRequests.count,
+              Set(runs.map(\.id)).count == runs.count else { throw T3Error.invalidResponse }
+        // 首窗的可见行可能已折叠待处理项。只索引原始条目中的本线程请求。
+        let local = try fields.decodeIfPresent([RequestForm.Candidate].self, forKey: .turnItems) ?? []
+        requestForms = local.compactMap(\.form).filter { $0.threadId == threadID }
         subagents = try fields.decodeIfPresent([SubagentSummary].self, forKey: .subagents) ?? []
 
         // 继承条目允许来自另一个线程。本地条目的来源和内容必须属于当前线程。
@@ -87,6 +93,9 @@ public struct ThreadSummary: Decodable, Sendable {
 }
 
 public struct ThreadMessage: Decodable, Sendable {
+    struct Marker: Decodable, Sendable {}
+    struct Context: Decodable, Sendable { let guest: Marker? }
+
     public enum Role: String, Decodable, Sendable {
         case user, assistant, system
     }
@@ -97,6 +106,11 @@ public struct ThreadMessage: Decodable, Sendable {
     public let runId: String?
     public let text: String
     public let streaming: Bool
+    let updatedAt: String?
+    let attachments: [QueuedAttachment]?
+    let context: Context?
+    let notification: Marker?
+    let delegatedCompletion: Marker?
 }
 
 public struct ProjectedTurnItem: Decodable, Sendable {
@@ -127,6 +141,7 @@ public struct TurnItem: Decodable, Sendable {
     let ordinal: UInt64?
     let runId: String?
     let requestId: String?
+    let requestForm: RequestForm?
     let subagentId: String?
     let inputIntent: String?
 
@@ -144,6 +159,7 @@ public struct TurnItem: Decodable, Sendable {
         ordinal = try fields.decodeIfPresent(UInt64.self, forKey: .ordinal)
         runId = try fields.decodeIfPresent(String.self, forKey: .runId)
         requestId = try fields.decodeIfPresent(String.self, forKey: .requestId)
+        requestForm = try RequestForm.Candidate(from: decoder).form
         subagentId = try fields.decodeIfPresent(String.self, forKey: .subagentId)
         inputIntent = try fields.decodeIfPresent(String.self, forKey: .inputIntent)
         title = try fields.decodeIfPresent(String.self, forKey: .title)

@@ -41,6 +41,13 @@ struct ConversationComposer: View {
                 HStack(alignment: .bottom, spacing: 6) {
                     editor
                     if let run = store.interruptible {
+                        Button { store.queue(in: address, after: run) } label: {
+                            Text("排队").font(.body.weight(.medium))
+                                .foregroundColor(store.canQueue && !composing ? theme.accent : theme.textTertiary)
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
+                        .disabled(!store.canQueue || composing)
+                        .accessibilityLabel("加入队列").accessibilityIdentifier("composer.queue")
                         Button { store.interrupt(run, in: address) } label: {
                             if store.interrupting != nil { ProgressView().frame(width: 44, height: 44) }
                             else { icon("stop.circle.fill").foregroundColor(theme.dangerRed) }
@@ -115,8 +122,8 @@ struct ConversationComposer: View {
             if store.checking == id || store.sending == id {
                 ProgressView()
             } else if store.retryable == id {
-                Button("原样重试") { store.retry(id) }
-                    .disabled(!store.canStart).accessibilityIdentifier("composer.retry")
+                Button(command.dispatchMode.type == .queueAfterActive ? "重新排队" : "原样重试") { store.retry(id) }
+                    .disabled(!store.canDispatch(command)).accessibilityIdentifier("composer.retry")
             } else {
                 Button("核对") { store.verify(id) }
                     .disabled(!store.canCheck).accessibilityIdentifier("composer.verify")

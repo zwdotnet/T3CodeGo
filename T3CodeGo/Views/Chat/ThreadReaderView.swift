@@ -298,6 +298,7 @@ private extension ReadingItem {
         signature.combine(text)
         signature.combine(kind.rawValue)
         signature.combine(status)
+        signature.combine(decision)
         signature.combine(activityType)
         signature.combine(exitCode)
         signature.combine(streaming)
@@ -308,7 +309,17 @@ private extension ReadingItem {
         case "pending", "waiting": return "待处理"
         case "queued": return "排队中"
         case "running", "in_progress": return "进行中"
-        case "completed", "resolved": return "已完成"
+        case "resolved":
+            switch decision {
+            case "accept": return "已允许"
+            case "acceptForSession": return "本次会话已允许"
+            case "acceptAlways": return "已始终允许"
+            case "decline": return "已拒绝"
+            case "cancel": return "已取消"
+            default: return "已答复"
+            }
+        case "completed": return "已完成"
+        case "expired": return "已过期"
         case "failed": return "失败"
         case "cancelled": return "已取消"
         default: return status

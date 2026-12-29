@@ -41,7 +41,7 @@ final class DirectTransport: NSObject, URLSessionTaskDelegate, HTTPTransport {
 }
 
 enum Endpoint: Equatable {
-    case environment, session, exchange, shell, bounded(ThreadID)
+    case environment, session, exchange, shell, bounded(ThreadID), detail(ThreadID)
     case ticket, socket, history(ThreadID, String)
 
     func url(on base: URL) throws -> URL {
@@ -57,7 +57,7 @@ enum Endpoint: Equatable {
         case .shell: path = "/api/orchestration/shell"
         case .ticket: path = "/api/auth/websocket-ticket/rpc"
         case .socket: path = "/ws"
-        case .bounded(let id), .history(let id, _):
+        case .bounded(let id), .history(let id, _), .detail(let id):
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
             guard id.rawValue != ".", id.rawValue != "..",
                   let segment = id.rawValue.addingPercentEncoding(withAllowedCharacters: allowed) else {
@@ -70,6 +70,8 @@ enum Endpoint: Equatable {
                 }
                 path = root + "/history"
                 parts.percentEncodedQuery = "cursor=" + encoded + "&view=conversation"
+            } else if case .detail = self {
+                path = root
             } else {
                 path = root + "/bounded"
             }
@@ -106,7 +108,7 @@ struct EnvironmentHTTP: Sendable {
             }
         }
         switch endpoint {
-        case .shell, .bounded, .history:
+        case .shell, .bounded, .detail, .history:
             guard grant != nil else { throw T3Error.sessionExpired }
             request.setValue(String(OrchestrationV2.version), forHTTPHeaderField: OrchestrationV2.versionHeader)
         case .ticket:

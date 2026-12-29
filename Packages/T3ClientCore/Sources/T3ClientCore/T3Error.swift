@@ -9,6 +9,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case keychain, storage, threadMismatch, threadUnavailable
     case historyBoundary, liveProtocol, ticketExpired
     case operateDenied, commandRejected, threadBusy, runChanged
+    case queueChanged, requestChanged, interactionPending, interactionUnknown
 
     public var errorDescription: String? {
         switch self {
@@ -43,6 +44,10 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .commandRejected: return "电脑未接受操作，请核对线程状态。"
         case .threadBusy: return "线程正在运行或等待处理。可先编辑草稿。"
         case .runChanged: return "目标运行已经结束或发生变化。"
+        case .queueChanged: return "排队项已变化，请核对最新内容。"
+        case .requestChanged: return "请求已更新或处理，请核对最新状态。"
+        case .interactionPending: return "操作已提交，正在等待电脑确认。"
+        case .interactionUnknown: return "尚未核实目标的最新状态，请稍后核对。"
         }
     }
 }

@@ -42,6 +42,7 @@ struct ReadingWindow {
     let runStatus: String?
     let runUserMessageId: MessageID?
     let pendingRequests: Int
+    let interactionRevision: UInt64
     var position: ReadingPosition
 
     /// 同一进程回到前台时，仍可核对磁盘切片以外已加载的正文和锚点。
@@ -68,6 +69,7 @@ struct ReadingWindow {
         runStatus = timeline.runStatus
         runUserMessageId = timeline.runUserMessageId
         pendingRequests = timeline.pendingRequestCount
+        interactionRevision = timeline.interactionRevision
         self.position = position.valid(in: rows)
     }
 
@@ -83,6 +85,7 @@ struct ReadingWindow {
         runStatus = nil
         runUserMessageId = nil
         pendingRequests = 0
+        interactionRevision = 0
         position = ReadingPosition(pinned: state.isPinnedToBottom, anchor: state.anchorMessageId).valid(in: rows)
     }
 }

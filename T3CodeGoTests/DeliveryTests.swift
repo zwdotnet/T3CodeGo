@@ -169,7 +169,7 @@ final class DeliveryTests: XCTestCase {
 }
 
 @MainActor
-private final class CommandProbe: ConversationCommands {
+final class CommandProbe: ConversationCommands {
     var sent: [MessageDispatch] = []
     var beforeReturn: ((MessageDispatch) throws -> Void)?
 
@@ -183,7 +183,7 @@ private final class CommandProbe: ConversationCommands {
 }
 
 @MainActor
-private final class DeliveryFixture {
+final class DeliveryFixture {
     let file: URL
     let storage: DeliveryStore
     let channel = CommandProbe()

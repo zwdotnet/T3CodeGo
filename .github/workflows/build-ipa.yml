@@ -30,6 +30,10 @@ on:
         description: 可选，定点设备构建只运行 M3Tests 中的指定方法
         type: string
         default: ''
+      interaction_only:
+        description: M4 排队和答复定点验证，all 范围只打包设备 IPA 并运行 iPhone 宿主用例
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -52,6 +56,7 @@ jobs:
             inputs.scope == 'device' && '["device"]' ||
             inputs.scope == 'iphone' && '["iphone"]' ||
             inputs.scope == 'ipad' && '["ipad"]' ||
+            inputs.interaction_only && '["device","iphone"]' ||
             '["device","iphone","ipad"]'
           ) }}
     env:
@@ -77,6 +82,7 @@ jobs:
           CHAT_ONLY: ${{ inputs.chat_only }}
           DELIVERY_ONLY: ${{ inputs.delivery_only }}
           DELIVERY_CASE: ${{ inputs.delivery_case }}
+          INTERACTION_ONLY: ${{ inputs.interaction_only }}
         run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
 
       - name: Save build and test evidence

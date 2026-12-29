@@ -11,9 +11,9 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var window: ReadingWindow? {
         didSet {
             guard oldValue?.threadId != window?.threadId else { return }
-            if let active, let window {
-                composer.select(DeliveryScope(profile: active, threadId: window.threadId))
-            } else { composer.select(nil) }
+            let address = active.flatMap { host in window.map { DeliveryScope(profile: host, threadId: $0.threadId) } }
+            composer.select(address)
+            interactions.select(address)
         }
     }
     @Published private(set) var access: SessionAccess?
@@ -29,6 +29,7 @@ final class WorkspaceStore: ObservableObject {
 
     let service = T3Service()
     let composer = ComposerStore()
+    let interactions = InteractionStore()
     private let vault = KeychainCredentialVault()
     private let connections: ConnectionStorage
     private let cache: ReadingCache
@@ -81,6 +82,7 @@ final class WorkspaceStore: ObservableObject {
         guard active != nil, !changingConnection, !suspended else { return }
         if down {
             composer.disconnect(offline: true)
+            interactions.disconnect()
             offline = true
             access = nil
             cachedWindow = window != nil
@@ -185,6 +187,7 @@ final class WorkspaceStore: ObservableObject {
     private func cancelLoad() {
         writeCheckpoint()
         composer.disconnect(offline: networkWasDown)
+        interactions.disconnect()
         generation = UUID()
         loadTask?.cancel()
         loadTask = nil
@@ -332,15 +335,18 @@ final class WorkspaceStore: ObservableObject {
         }
         let changedBoundary = changedWindow || window?.historyCursor != update.timeline?.historyCursor
         if let timeline = update.timeline {
-            if changedBoundary || window?.slice.sequence != timeline.sequence {
+            if changedBoundary || window?.slice.sequence != timeline.sequence ||
+                window?.interactionRevision != timeline.interactionRevision {
                 window = ReadingWindow(timeline: timeline, position: window?.position ?? .bottom)
                 windowChanged = true
             }
             if !disconnected, update.phase == .synchronized, let active, let live, let nextAccess {
-                composer.update(timeline, in: DeliveryScope(profile: active, threadId: timeline.threadId),
-                                shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
+                let address = DeliveryScope(profile: active, threadId: timeline.threadId)
+                composer.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
+                interactions.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
             } else if phaseChanged || changedWindow {
                 composer.disconnect(offline: disconnected)
+                interactions.disconnect()
             }
         } else if window != nil {
             writeCheckpoint()

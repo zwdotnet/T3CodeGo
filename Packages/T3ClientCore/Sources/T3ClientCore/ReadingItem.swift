@@ -9,6 +9,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     public internal(set) var streaming: Bool
     public let activityType: String?
     public internal(set) var status: String?
+    public internal(set) var decision: String?
     public let exitCode: Int?
     // 旧版缓存没有这些关联字段，仍可离线显示。
     public let messageId: MessageID?
