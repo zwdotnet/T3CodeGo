@@ -33,6 +33,8 @@ final class T3CodeGoUITests: XCTestCase {
 
     @MainActor
     func testChatPreview() {
+        // Intel 模拟器首次启动较慢，单独给长对话的交互和位置测量留出时间。
+        executionTimeAllowance = 420
         let app = XCUIApplication()
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         let device = pad ? "ipad" : "iphone"
@@ -61,10 +63,10 @@ final class T3CodeGoUITests: XCTestCase {
         XCTAssertTrue(code.waitForExistence(timeout: 8))
         let copy = app.buttons["chat.code.copy"]
         waitForTap(copy)
+        XCTAssertEqual(copy.label, "复制代码")
         capture(device + "-standard")
+        // tap() 等待界面空闲后，1.6 秒的反馈可能已经消失。CI 直接核对模拟器剪贴板。
         copy.tap()
-        wait(for: [expectation(for: NSPredicate(format: "label CONTAINS '已复制'"),
-                               evaluatedWith: copy)], timeout: 4)
         let title = app.staticTexts["navigation.title"]
         if !pad {
             measureProcess(in: app, prefix: "")

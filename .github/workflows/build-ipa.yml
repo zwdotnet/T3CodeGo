@@ -13,6 +13,10 @@ on:
         type: choice
         default: macos-15
         options: [macos-15, macos-15-intel]
+      chat_only:
+        description: 模拟器仅复验聊天预览
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -56,6 +60,8 @@ jobs:
 
       - name: Generate project, build and verify
         shell: bash
+        env:
+          CHAT_ONLY: ${{ inputs.chat_only }}
         run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
 
       - name: Save build and test evidence

@@ -123,28 +123,43 @@ xcrun simctl ui "$udid" appearance "$appearance"
 xcrun simctl ui "$udid" content_size large
 echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 
-for suite in T3CodeGoTests T3CodeGoUITests; do
+suites=(T3CodeGoTests T3CodeGoUITests)
+if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); fi
+for suite in "${suites[@]}"; do
+    selected="$suite"
+    if [[ "$suite" == T3CodeGoUITests ]]; then
+        if [[ "${CHAT_ONLY:-false}" == true ]]; then selected="$suite/T3CodeGoUITests/testChatPreview"; fi
+        printf 'T3CodeGo-CI' | xcrun simctl pbcopy "$udid"
+    fi
     result="$logs/$suite.xcresult"
     logged "$suite" xcodebuild "${project[@]}" -configuration Debug -sdk iphonesimulator \
         -destination "platform=iOS Simulator,id=$udid" -destination-timeout 120 -resultBundlePath "$result" \
-        -parallel-testing-enabled NO -only-testing:"$suite" -test-timeouts-enabled YES \
+        -parallel-testing-enabled NO -only-testing:"$selected" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 120 ONLY_ACTIVE_ARCH=YES \
         ENABLE_TESTABILITY=YES SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
     xcrun xcresulttool get test-results summary --path "$result" > "$logs/$suite.json"
-    python3 - "$logs/$suite.json" "$suite" <<'PY'
+    python3 - "$logs/$suite.json" "$selected" "$udid" <<'PY'
 import json
 from pathlib import Path
+import subprocess
 import sys
+from textwrap import dedent
 
 summary = json.loads(Path(sys.argv[1]).read_text())
-expected = 25 if sys.argv[2] == 'T3CodeGoTests' else 3
+expected = {'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1}[sys.argv[2]]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
+if sys.argv[2].startswith('T3CodeGoUITests'):
+    copied = subprocess.check_output(['xcrun', 'simctl', 'pbpaste', sys.argv[3]], text=True)
+    preview = Path('T3CodeGo/Views/Chat/PreviewConversation.swift').read_text(encoding='utf-8')
+    snippet = dedent(preview.split('```swift\n', 1)[1].split('```', 1)[0]).rstrip('\n')
+    assert snippet and copied.rstrip('\n') == snippet, 'Preview code did not reach the simulator pasteboard'
+    print('T04_CODE_COPY verified')
 PY
 done
 
 xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
-python3 - "$lane" "$logs" <<'PY'
+python3 - "$lane" "$logs" "${CHAT_ONLY:-false}" <<'PY'
 import math
 from pathlib import Path
 import re
@@ -153,7 +168,8 @@ import sys
 lane, logs = sys.argv[1], Path(sys.argv[2])
 text = (logs / 'T3CodeGoUITests.log').read_text()
 assert 'T04_DEVICE ' + lane in text, 'Simulator idiom mismatch or missing device log'
-assert len(list((logs / 'screenshots').rglob('*.png'))) >= 3, 'Missing UI attachments'
+required = 2 if sys.argv[3] == 'true' else 3
+assert len(list((logs / 'screenshots').rglob('*.png'))) >= required, 'Missing UI attachments'
 if lane == 'iphone':
     for prefix in ('', 'LONG_CHAT_'):
         for action in ('TOGGLE', 'COLLAPSE'):
