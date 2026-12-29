@@ -56,7 +56,9 @@ targets:
       - path: T3CodeGo/Views/Chat/MarkdownParser.swift
       - path: T3CodeGo/Views/Chat/PreviewConversation.swift
       - path: T3CodeGo/Views/Chat/ScrollToMessageRequest.swift
+      - path: T3CodeGo/Views/Chat/VirtualizedChatListView.swift
       - path: Packages/T3ClientCore/Tests/T3ClientCoreTests
+        createIntermediateGroups: false
     dependencies:
       - package: AgentAppCore
       - package: T3ClientCore

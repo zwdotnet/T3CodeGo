@@ -176,7 +176,7 @@ private final class HostingChatCell: UICollectionViewCell {
 /// Deterministic custom vertical `UICollectionViewLayout` with per-item exact height caching.
 /// Strictly locks `contentSize.width == collectionView.bounds.width` so full-screen drawer
 /// swipe arbitration never misidentifies vertical chat lists as horizontal scrollers.
-private final class AnchorPreservingChatLayout: UICollectionViewLayout {
+final class AnchorPreservingChatLayout: UICollectionViewLayout {
     var horizontalInset: CGFloat = 18
 
     private(set) var items: [ChatListRowDescriptor] = []

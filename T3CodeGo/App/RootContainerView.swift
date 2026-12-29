@@ -13,7 +13,8 @@ struct RootContainerView: View {
     let storageCheck: StorageCheck
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @StateObject private var drag = DrawerDragController()
+    // 根视图只保留对象，逐帧的发布由 DrawerOffsetContainer 订阅。
+    @State private var drag = DrawerDragController()
     @State private var drawerOpen = false
     @State private var showingStorage = false
     @State private var preview: PreviewConversation?
@@ -78,6 +79,16 @@ struct RootContainerView: View {
     }
 
     private var sidebar: some View {
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                sidebarContent
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
+            }
+        }
+        .background(theme.sidebarBackground.ignoresSafeArea())
+    }
+
+    private var sidebarContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(AgentAppIdentity.current.appName)
                 .font(.title2.bold())
@@ -122,8 +133,6 @@ struct RootContainerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(theme.sidebarBackground.ignoresSafeArea())
     }
 
     @ViewBuilder

@@ -31,8 +31,9 @@ logged() {
     fi
 }
 
-logged baseline python3 scripts/verify-baseline.py
 logged generate xcodegen generate
+logged baseline python3 scripts/verify-baseline.py --project
+cp T3CodeGo.xcodeproj/project.pbxproj T3CodeGo.xcodeproj/xcshareddata/xcschemes/T3CodeGo.xcscheme "$logs/"
 project=(-project T3CodeGo.xcodeproj -scheme T3CodeGo -derivedDataPath "$work/DerivedData")
 logged packages xcodebuild "${project[@]}" -resolvePackageDependencies
 logged targets xcodebuild -project T3CodeGo.xcodeproj -list
@@ -41,7 +42,7 @@ if [[ "$lane" == device ]]; then
     for config in debug release; do
         logged "spm-$config" swift test --package-path Packages/T3ClientCore \
             --configuration "$config" -Xswiftc -warnings-as-errors
-        grep -Eq 'Executed [1-9][0-9]* tests?, with 0 failures' "$logs/spm-$config.log"
+        grep -Eq 'Executed (9|[1-9][0-9]+) tests, with 0 failures' "$logs/spm-$config.log"
         if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
     done
     for config in Debug Release; do
@@ -76,7 +77,8 @@ with zipfile.ZipFile(ipa) as archive:
     assert prefix + 'T3CodeGo' in files and prefix + 'Assets.car' in files
     assert not any('_CodeSignature/' in f or '.xctest/' in f or
                    f.lower().endswith(('.mobileprovision', '.js', '.wasm', '.onnx', 'v2-send-command.json',
-                                       'v2-thread-bounded-snapshot.json')) for f in files)
+                                       'v2-thread-bounded-snapshot.json', 'dispatch-text.json',
+                                       'subscribe-thread.json')) for f in files)
     info = plistlib.loads(archive.read(prefix + 'Info.plist'))
     assert info['CFBundleIdentifier'] == 'dev.t3codego.app'
     assert info['CFBundleExecutable'] == info['CFBundleDisplayName'] == 'T3CodeGo'
@@ -125,7 +127,8 @@ xcrun simctl bootstatus "$udid" -b
 appearance=light
 if [[ "$lane" == iphone ]]; then appearance=dark; fi
 xcrun simctl ui "$udid" appearance "$appearance"
-echo "appearance=$appearance" | tee -a "$logs/simulator.log"
+xcrun simctl ui "$udid" content_size large
+echo "appearance=$appearance content_size=large" | tee -a "$logs/simulator.log"
 
 for suite in T3CodeGoTests T3CodeGoUITests; do
     result="$logs/$suite.xcresult"
@@ -141,7 +144,7 @@ from pathlib import Path
 import sys
 
 summary = json.loads(Path(sys.argv[1]).read_text())
-expected = 15 if sys.argv[2] == 'T3CodeGoTests' else 2
+expected = 16 if sys.argv[2] == 'T3CodeGoTests' else 2
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
 PY
@@ -149,6 +152,7 @@ done
 
 xcrun xcresulttool export attachments --path "$logs/T3CodeGoUITests.xcresult" --output-path "$logs/screenshots"
 python3 - "$lane" "$logs" <<'PY'
+import math
 from pathlib import Path
 import re
 import sys
@@ -161,6 +165,12 @@ if lane == 'iphone':
     for prefix in ('', 'LONG_CHAT_'):
         for action in ('TOGGLE', 'COLLAPSE'):
             key = prefix + 'PROCESS_' + action + '_Y'
-            match = re.search(r'(?m)^' + key + r' before=\S+ after=\S+ delta=(\S+) bodyDelta=(\S+)', text)
-            assert match and all(float(value) == 0 for value in match.groups()), key
+            pattern = (r'(?<!\w)' + key + r' before=(\S+) after=(\S+) delta=(\S+) bodyDelta=(\S+)'
+                       r' bodyBefore=(\S+) bodyAfter=(\S+)')
+            samples = re.findall(pattern, text)
+            assert samples, key
+            for sample in samples:
+                before, after, delta, body_delta, body_before, body_after = map(float, sample)
+                assert math.isfinite(before) and math.isfinite(body_before), key
+                assert before == after and body_before == body_after and delta == body_delta == 0, key
 PY

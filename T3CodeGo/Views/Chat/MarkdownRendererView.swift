@@ -263,6 +263,7 @@ struct MarkdownRendererView: View, Equatable {
                     .foregroundColor(copiedBlockId == id ? theme.onlineGreen : theme.textSecondary)
                 }
                 .buttonStyle(PressScaleButtonStyle())
+                .accessibilityLabel(Text(copiedBlockId == id ? "已复制" : "复制代码"))
                 .accessibilityIdentifier("chat.code.copy")
             }
             .padding(.horizontal, 14)

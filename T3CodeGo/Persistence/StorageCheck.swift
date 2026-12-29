@@ -32,11 +32,11 @@ actor StorageCheck {
     }
 
     func inspect() -> Status {
-        let configuration = defaults.string(forKey: scope)
+        let configuration = defaults.object(forKey: scope)
         let secret = KeychainStore.load(forKey: account)
         let cached = database.loadSessionsSync(Marker.self, serverId: scope, archived: false)
         if configuration == nil, secret == nil, cached.isEmpty { return .empty }
-        guard let configuration, let id = UUID(uuidString: configuration), let secret,
+        guard let configuration = configuration as? String, let id = UUID(uuidString: configuration), let secret,
               cached == [Marker(configurationID: id, secret: secret)] else { return .incomplete }
         return .verified
     }
@@ -46,12 +46,18 @@ actor StorageCheck {
         guard existing == .empty else { return existing }
         let id = UUID()
         let secret = UUID().uuidString
-        guard KeychainStore.save(secret, forKey: account) else { return .incomplete }
         let marker = Marker(configurationID: id, secret: secret)
         database.upsertSession(id: id.uuidString, sortTimestamp: Date().timeIntervalSince1970,
                                value: marker, serverId: scope, archived: false)
+        // 在同一串行队列读回已提交的记录，写入失败时不会留下新的密钥或配置。
+        let persisted = database.loadSessionsSync(Marker.self, serverId: scope, archived: false)
+        guard persisted == [marker] else { return .incomplete }
+        guard KeychainStore.save(secret, forKey: account) else {
+            database.deleteServer(serverId: scope)
+            database.flushSync()
+            return .incomplete
+        }
         defaults.set(id.uuidString, forKey: scope)
-        // 同一数据库串行队列上的同步读会等待写事务结束。未核实的写入可经自检入口清理。
         guard inspect() == .verified else { return .incomplete }
         AppLogger.shared.info("StorageCheck", "本机测试配置已核对")
         return .verified

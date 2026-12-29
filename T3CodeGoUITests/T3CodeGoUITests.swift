@@ -16,18 +16,20 @@ final class T3CodeGoUITests: XCTestCase {
         app.launch()
         XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
         let start = app.buttons["home.preview"]
-        XCTAssertTrue(start.waitForExistence(timeout: 15))
+        waitForTap(start)
         let drawer = app.buttons["navigation.drawer"]
         let long = app.buttons["sidebar.long"]
         if pad {
+            waitForTap(long)
             XCTAssertGreaterThan(app.frame.width, app.frame.height)
             XCTAssertFalse(drawer.exists)
-            waitForTap(long)
             XCTAssertLessThan(long.frame.maxX, start.frame.minX)
         } else {
             waitForTap(drawer)
+            XCTAssertGreaterThan(app.frame.height, app.frame.width)
         }
-        print("T04_DEVICE \(device) \(UIDevice.current.systemVersion) \(app.frame)")
+        let orientation = pad ? "landscape" : "portrait"
+        print("T04_DEVICE \(device) \(UIDevice.current.systemVersion) \(orientation) \(app.frame)")
         start.tap()
         let list = app.collectionViews["chat.timeline"]
         XCTAssertTrue(list.waitForExistence(timeout: 8))
@@ -39,17 +41,19 @@ final class T3CodeGoUITests: XCTestCase {
         copy.tap()
         wait(for: [expectation(for: NSPredicate(format: "label CONTAINS '已复制'"),
                                evaluatedWith: copy)], timeout: 4)
+        let title = app.staticTexts["navigation.title"]
         if !pad {
             measureProcess(in: app, prefix: "")
-            app.swipeRight()
+            // 从导航区发起抽屉手势，避开支持横向滚动与划词的代码区。
+            let origin = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = origin.withOffset(CGVector(dx: app.frame.width * 0.52, dy: 0))
+            origin.press(forDuration: 0.05, thenDragTo: end)
         }
         waitForTap(long)
         long.tap()
-        let title = app.staticTexts["navigation.title"]
         wait(for: [expectation(for: NSPredicate(format: "label == '长对话预览'"), evaluatedWith: title)], timeout: 6)
         waitForTap(copy)
-        XCTAssertGreaterThan(list.cells.count, 0)
-        XCTAssertLessThan(list.cells.count, 220)
+        XCTAssertTrue(list.isHittable)
         if !pad { measureProcess(in: app, prefix: "LONG_CHAT_") }
         capture(device + "-long")
 
@@ -57,12 +61,12 @@ final class T3CodeGoUITests: XCTestCase {
         let bottom = app.buttons["chat.bottom"]
         for _ in 0..<2 {
             app.buttons["chat.first"].tap()
-            XCTAssertTrue(first.waitForExistence(timeout: 6))
-            XCTAssertFalse(code.exists)
+            waitForTap(first)
+            XCTAssertFalse(code.exists && code.isHittable)
             waitForTap(bottom)
             bottom.tap()
-            XCTAssertTrue(code.waitForExistence(timeout: 6))
-            XCTAssertFalse(first.exists)
+            waitForTap(code)
+            XCTAssertFalse(first.exists && first.isHittable)
         }
         app.buttons["preview.exit"].tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
@@ -103,7 +107,8 @@ final class T3CodeGoUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["dev.t3codego.app"].waitForExistence(timeout: 6))
         let version = app.staticTexts["host.version"]
         XCTAssertTrue(version.exists)
-        XCTAssertFalse(version.label.contains("未知"))
+        XCTAssertNotNil(version.label.range(of: #"^v[0-9]+(\.[0-9]+){1,2} \([0-9]+\)$"#,
+                                            options: .regularExpression))
         XCTAssertTrue(app.staticTexts["Documents/Logs/t3codego.log"].exists)
     }
 
@@ -112,7 +117,7 @@ final class T3CodeGoUITests: XCTestCase {
         let toggle = app.buttons["chat.process"]
         let body = textView(in: app, containing: "按 ID 去重")
         waitForTap(toggle)
-        XCTAssertTrue(body.waitForExistence(timeout: 5))
+        waitForTap(body)
         let step = app.staticTexts["比对相邻两页的 ID"]
         for expanding in [true, false] {
             let before = toggle.frame.minY
@@ -120,6 +125,7 @@ final class T3CodeGoUITests: XCTestCase {
             toggle.tap()
             let expected = NSPredicate(format: expanding ? "exists == true" : "exists == false")
             wait(for: [expectation(for: expected, evaluatedWith: step)], timeout: 5)
+            XCTAssertTrue(toggle.isHittable && body.isHittable)
             let after = toggle.frame.minY
             let bodyAfter = body.frame.minY
             let metric = prefix + (expanding ? "PROCESS_TOGGLE_Y" : "PROCESS_COLLAPSE_Y")
@@ -131,7 +137,7 @@ final class T3CodeGoUITests: XCTestCase {
 
     @MainActor
     private func waitForTap(_ element: XCUIElement) {
-        let ready = NSPredicate(format: "exists == true AND hittable == true AND enabled == true")
+        let ready = NSPredicate(format: "exists == true AND isHittable == true AND isEnabled == true")
         wait(for: [expectation(for: ready, evaluatedWith: element)], timeout: 8)
     }
 

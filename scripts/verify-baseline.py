@@ -1,5 +1,6 @@
 """在干净检出上核对 M0 的依赖边界、固定快照与宿主资源。仅用 Python 标准库。"""
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -7,6 +8,7 @@ import plistlib
 import re
 import struct
 import subprocess
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,7 +102,34 @@ def check_resources():
     print(f"Info.plist · {len(icons)} 个图标规格")
 
 
+def check_generated_project():
+    project = ROOT / "T3CodeGo.xcodeproj"
+    pbx = (project / "project.pbxproj").read_text(encoding="utf-8")
+    packages = re.findall(r'\brelativePath = "?([^";]+)"?;', pbx)
+    require(sorted(packages) == [CORE, "Packages/T3ClientCore"], "生成工程的本地包路径异常")
+    require("XCRemoteSwiftPackageReference" not in pbx and "HermesIOS" not in pbx,
+            "工程中出现远程包或旧仓库引用")
+    for path in re.findall(r'\bpath = "?([^";]+)"?;', pbx):
+        require(not re.search(r"^(/|[A-Za-z]:|~)|(^|/)\.\.(/|$)|\\", path), f"工程文件路径越界 {path}")
+
+    scheme = ET.parse(project / "xcshareddata/xcschemes/T3CodeGo.xcscheme")
+    targets = {node.get("BlueprintName") for node in scheme.findall(
+        "./BuildAction/BuildActionEntries/BuildActionEntry/BuildableReference"
+    )}
+    tests = {node.get("BlueprintName") for node in scheme.findall(
+        "./TestAction/Testables/TestableReference[@skipped='NO']/BuildableReference"
+    )}
+    require(tests == {"T3CodeGoTests", "T3CodeGoUITests"} and targets == tests | {"T3CodeGo"},
+            "共享 scheme 未完整包含宿主与两个测试目标")
+    print("生成工程 · 两个仓库内相对包路径 · 共享 scheme 含三个目标和两套测试")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", action="store_true", help="同时核对 XcodeGen 生成的工程与共享 scheme")
+    args = parser.parse_args()
     check_sources()
     check_fixtures()
     check_resources()
+    if args.project:
+        check_generated_project()

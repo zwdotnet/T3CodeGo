@@ -78,6 +78,11 @@ final class HostIsolationTests: XCTestCase {
         let check = StorageCheck(database: reopened, defaults: defaults)
         let loaded = await check.inspect()
         XCTAssertEqual(loaded, .verified)
+        let original = driver.data
+        driver.data = Data(UUID().uuidString.utf8)
+        let mismatched = await check.create()
+        XCTAssertEqual(mismatched, .incomplete)
+        driver.data = original
         driver.failDeletion = true
         let failedRemoval = await check.remove()
         XCTAssertEqual(failedRemoval, .incomplete)
@@ -89,12 +94,25 @@ final class HostIsolationTests: XCTestCase {
         XCTAssertNil(driver.data)
         XCTAssertEqual(reopened.loadSessionsSync(String.self, serverId: "another-connection", archived: false), ["other"])
 
+        driver.failAddition = true
+        let failedAdd = await check.create()
+        XCTAssertEqual(failedAdd, .incomplete)
+        let afterFailedAdd = await check.inspect()
+        XCTAssertEqual(afterFailedAdd, .empty)
+        driver.failAddition = false
+
         reopened.simulateInsertFailureAtRowIndex = 0
         let interrupted = await check.create()
         XCTAssertEqual(interrupted, .incomplete)
+        XCTAssertNil(driver.data)
+        let afterRollback = await check.inspect()
+        XCTAssertEqual(afterRollback, .empty)
         reopened.simulateInsertFailureAtRowIndex = nil
+        let retried = await check.create()
+        XCTAssertEqual(retried, .verified)
         let cleaned = await check.remove()
         XCTAssertEqual(cleaned, .empty)
+        XCTAssertEqual(reopened.loadSessionsSync(String.self, serverId: "another-connection", archived: false), ["other"])
     }
 }
 
@@ -103,6 +121,7 @@ private final class TestKeychain {
     var data: Data?
     var service: String?
     var account: String?
+    var failAddition = false
     var failDeletion = false
 
     private func matches(_ query: [String: Any]) -> Bool {
@@ -118,6 +137,7 @@ private final class TestKeychain {
                 return errSecSuccess
             },
             add: { attrs in
+                if self.failAddition { return errSecIO }
                 self.account = attrs[kSecAttrAccount as String] as? String
                 self.service = attrs[kSecAttrService as String] as? String
                 self.data = attrs[kSecValueData as String] as? Data
