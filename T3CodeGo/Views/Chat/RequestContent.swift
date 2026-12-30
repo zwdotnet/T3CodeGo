@@ -5,6 +5,8 @@ import T3ClientCore
 struct RequestContent: View {
     @ObservedObject var store: InteractionStore
     let request: PendingRequest
+    let workspace: WorkspaceStore
+    @State private var transferring = Set<String>()
 
     private var reply: InteractionStore.Reply { store.reply(to: request) }
     private var enabled: Bool { store.canAct(.request(request.id)) && reply.original == request }
@@ -120,6 +122,16 @@ struct RequestContent: View {
                     .accessibilityIdentifier("question.\(request.id).\(question.id).\(index)")
                     .accessibilityAddTraits(answer(question).selections.contains(option.id) ? .isSelected : [])
                 }
+                if let scope = store.scope, workspace.access?.uploads.questions == true || reply.attachments[question.id]?.isEmpty == false {
+                    QuestionFiles(workspace: workspace, scope: scope, files: reply.attachments[question.id] ?? [],
+                                  append: { item in updateFiles(question.id) { $0.append(item) } },
+                                  remove: { id in updateFiles(question.id) { $0.removeAll { $0.id == id } } },
+                                  busy: { active in
+                                      if active { transferring.insert(question.id) }
+                                      else { transferring.remove(question.id) }
+                                  })
+                        .disabled(!enabled)
+                }
                 if question.acceptsText {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(question.options.isEmpty ? "填写答复" : "或自定义答复")
@@ -134,10 +146,19 @@ struct RequestContent: View {
             }
         }
         if available {
-            Button(request.mode == .message ? "以消息形式答复" : "提交答复") { submit(request.answer(reply.answers)) }
-                .disabled(!enabled || !request.canAnswer(reply.answers))
+            Button(request.mode == .message ? "以消息形式答复" : "提交答复") {
+                submit(request.answer(reply.answers, attachments: reply.attachments))
+            }
+                .disabled(!enabled || !transferring.isEmpty || !request.canAnswer(reply.answers))
                 .accessibilityIdentifier("question.submit.\(request.id)")
         }
+    }
+
+    private func updateFiles(_ id: String, change: (inout [MessageDispatch.Attachment]) -> Void) {
+        guard enabled else { return }
+        var next = reply
+        change(&next.attachments[id, default: []])
+        store.updateReply(next)
     }
 
     private func requirement(_ question: InputQuestion) -> String {
@@ -179,5 +200,30 @@ struct RequestContent: View {
     private func submit(_ command: InteractionCommand?) {
         guard let command, let scope = store.scope else { return }
         store.submit(command, in: scope)
+    }
+}
+
+@MainActor
+private struct QuestionFiles: View {
+    @ObservedObject var workspace: WorkspaceStore
+    let scope: DeliveryScope
+    let files: [MessageDispatch.Attachment]
+    let append: (MessageDispatch.Attachment) -> Void
+    let remove: (String) -> Void
+    let busy: (Bool) -> Void
+    @StateObject private var transfer = AttachmentTransferStore()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let limits = workspace.access?.uploads, limits.questions {
+                Menu { AttachmentActions(transfer: transfer, limits: limits) } label: {
+                    Label("添加答题附件", systemImage: "paperclip").font(.footnote).frame(minHeight: 34)
+                }.disabled(transfer.blocked)
+            }
+            AttachmentTray(transfer: transfer, workspace: workspace, scope: scope, files: files, question: true,
+                           append: append, remove: remove)
+        }
+        .onChange(of: transfer.blocked, perform: busy)
+        .onDisappear { busy(false) }
     }
 }

@@ -75,7 +75,7 @@ struct PairingView: View {
                     .disabled(authorizing)
                     Section {
                         if let previous {
-                            Text("配对成功后将移除本机「\(previous.label)」的旧授权与缓存。原草稿和待核对消息保留在“本机发件箱”，仅供查阅。")
+                            Text("配对成功后将移除本机「\(previous.label)」的旧授权与缓存。原消息保留在“设置 → 草稿与待核对消息”，仅供查阅。")
                                 .font(.footnote).foregroundColor(.orange)
                             if previous.environmentId != preview.environmentId {
                                 Text("环境 ID 已改变，请核实电脑身份。").foregroundColor(.red)

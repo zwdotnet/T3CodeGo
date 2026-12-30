@@ -20,6 +20,7 @@ final class InteractionStore: ObservableObject {
     struct Reply {
         let original: PendingRequest
         var answers: [String: QuestionDraft] = [:]
+        var attachments: [String: [MessageDispatch.Attachment]] = [:]
         var feedback = ""
     }
 

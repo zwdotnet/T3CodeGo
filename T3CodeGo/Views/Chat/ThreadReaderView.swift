@@ -67,6 +67,10 @@ struct ThreadReaderView: View {
     let historyIssue: T3Error?
     let onEarlier: (_ automatic: Bool) -> Void
     let onPosition: (ReadingPosition) -> Void
+    let workspace: WorkspaceStore
+    let address: DeliveryScope
+    @ObservedObject var interactions: InteractionStore
+    let openQueue: () -> Void
     @StateObject private var handle = ChatScrollHandle()
     @State private var measuredWidth: CGFloat?
     @State private var pinned = true
@@ -78,8 +82,8 @@ struct ThreadReaderView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if window.rows.isEmpty && (!window.hasMore || cached) {
-                Text("这个线程还没有消息")
+            if window.rows.isEmpty && (!window.hasMore || cached) && interactions.requests.isEmpty && interactions.queue.isEmpty {
+                Text(cached ? "暂无已缓存的消息" : "发送第一条消息，开始对话")
                     .foregroundColor(theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -104,23 +108,23 @@ struct ThreadReaderView: View {
                     )
                 }
             }
-            Divider()
-            HStack {
-                Label(rangeDescription, systemImage: cached ? "internaldrive" : "text.bubble")
-                    .font(.caption).foregroundColor(theme.textSecondary)
-                    .accessibilityIdentifier("thread.range")
-                Spacer()
-                if !pinned {
-                    Button { handle.scrollToBottom(animated: true) } label: {
-                        Label(newMessages ? "有新消息" : "回到底部", systemImage: "arrow.down")
+        }
+        .overlay(alignment: .bottom) {
+            if !pinned {
+                Button { handle.scrollToBottom(animated: true) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down")
+                        if newMessages { Text("有新消息") }
                     }
-                    .font(.subheadline)
-                    .layoutPriority(1)
-                    .accessibilityIdentifier("chat.bottom")
+                    .font(.subheadline.weight(.medium)).foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 14).frame(height: 42)
+                    .background(Capsule().fill(theme.floatSurface))
+                    .overlay(Capsule().stroke(theme.border))
+                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
                 }
+                .accessibilityLabel(newMessages ? "有新消息" : "回到底部")
+                .accessibilityIdentifier("chat.bottom").padding(.bottom, 10)
             }
-            .frame(minHeight: 44)
-            .padding(.horizontal, inset)
         }
         .onChange(of: window.rows.last { $0.kind == .assistant || $0.kind == .user }) { message in
             if !pinned && !newMessages && message != nil { newMessages = true }
@@ -133,28 +137,6 @@ struct ThreadReaderView: View {
         var first = index
         while first > 0 && window.rows[first - 1].isProcessStep { first -= 1 }
         return window.rows[first].id
-    }
-
-    private var rangeDescription: String {
-        let range = window.hasMore ? "最近 \(window.rows.count) 项" : "共 \(window.rows.count) 项"
-        if cached {
-            if window.rows.count > window.slice.rows.count { return "已加载 \(window.rows.count) 项" }
-            return "本机缓存 · " + range + " · " + window.fetchedAt.formatted(date: .numeric, time: .shortened)
-        }
-        if window.pendingRequests > 0 { return "\(window.pendingRequests) 项待处理 · " + range }
-        switch window.runStatus {
-        case "queued": return "排队中 · " + range
-        case "preparing": return "准备中 · " + range
-        case "starting": return "启动中 · " + range
-        case "running": return "运行中 · " + range
-        case "waiting": return "等待输入 · " + range
-        case "failed": return "运行失败 · " + range
-        case "cancelled": return "已取消 · " + range
-        case "interrupted": return "已中断 · " + range
-        case "rolled_back": return "已回退 · " + range
-        case "completed": return "已完成 · " + range
-        default: return range
-        }
     }
 
     private var earlierControl: some View {
@@ -187,6 +169,11 @@ struct ThreadReaderView: View {
         var style = Hasher()
         style.combine(width)
         style.combine(theme.isDark)
+        style.combine(theme.typography.scaleLevel.rawValue)
+        style.combine(theme.typography.fontStyle.rawValue)
+        style.combine(theme.typography.oledDarkWeightStepDown)
+        var visibleRequests = Set<String>()
+        var visibleMessages = Set<MessageID>()
         if window.hasMore && !cached {
             var signature = style
             signature.combine(window.historyCursor)
@@ -216,6 +203,9 @@ struct ThreadReaderView: View {
                 })
             } else {
                 row.hashContent(into: &signature)
+                if let id = row.requestId { visibleRequests.insert(id) }
+                if row.kind == .user, let id = row.messageId { visibleMessages.insert(id) }
+                if row.kind == .user || row.requestId != nil { signature.combine(window.interactionRevision) }
                 signature.combine(cached && row.streaming)
                 let followsProcess = start > 0 && window.rows[start - 1].isProcessStep
                 result.append(ChatListRowDescriptor(id: "body-" + row.id, contentSignature: signature.finalize(),
@@ -223,6 +213,29 @@ struct ThreadReaderView: View {
                     AnyView(content(row, width: width))
                 })
             }
+        }
+        // 有些提供方仅在运行投影上返回队列和审批，正文首窗里还没有相应行。
+        for item in interactions.queue where item.messageId.map({ !visibleMessages.contains($0) }) ?? true {
+            var signature = style
+            signature.combine(item.text)
+            signature.combine(item.position)
+            signature.combine(window.interactionRevision)
+            result.append(ChatListRowDescriptor(id: "queued-" + item.id.rawValue, contentSignature: signature.finalize(),
+                                                estimatedHeight: 110, topSpacing: 16) {
+                AnyView(VStack(alignment: .trailing, spacing: 6) {
+                    userMessage(item.text ?? "正在核对排队消息…", files: item.attachments, width: width)
+                    InlineQueue(store: interactions, item: item, open: openQueue, theme: theme)
+                })
+            })
+        }
+        if interactions.requests.count == 1, let request = interactions.requests.first,
+           !visibleRequests.contains(request.id) {
+            var signature = style
+            signature.combine(window.interactionRevision)
+            result.append(ChatListRowDescriptor(id: "request-" + request.id, contentSignature: signature.finalize(),
+                                                estimatedHeight: 210, topSpacing: 14) {
+                AnyView(InlineRequest(store: interactions, workspace: workspace, id: request.id, theme: theme))
+            })
         }
         return result
     }
@@ -242,15 +255,65 @@ struct ThreadReaderView: View {
     private func content(_ row: ReadingItem, width: CGFloat) -> some View {
         switch row.kind {
         case .user:
-            UserMessageBubble(text: row.text.isEmpty ? "附件消息" : row.text, width: width, theme: theme)
+            VStack(alignment: .trailing, spacing: 6) {
+                userMessage(row.text, files: row.attachments ?? [], width: width)
+                if let id = row.messageId, let item = interactions.queue.first(where: { $0.messageId == id }) {
+                    InlineQueue(store: interactions, item: item, open: openQueue, theme: theme)
+                }
+            }
         case .assistant:
-            MarkdownRendererView(markdown: row.text.isEmpty ? "暂时没有文字内容" : row.text,
-                                 theme: theme, contentWidth: width, isStreaming: row.streaming && !cached)
+            VStack(alignment: .leading, spacing: 5) {
+                MarkdownRendererView(markdown: row.text.isEmpty ? "暂时没有文字内容" : row.text,
+                                     theme: theme, contentWidth: width, isStreaming: row.streaming && !cached)
+                if !row.streaming, !row.text.isEmpty {
+                    MessageActions(text: row.text, theme: theme)
+                }
+            }
         case .notice:
             Text(row.text).font(.footnote).foregroundColor(theme.textSecondary)
         case .activity:
-            ActivitySummary(item: row, theme: theme)
+            if let id = row.requestId, interactions.requests.contains(where: { $0.id == id }) {
+                InlineRequest(store: interactions, workspace: workspace, id: id, theme: theme)
+            } else { ActivitySummary(item: row, theme: theme) }
         }
+    }
+
+    @ViewBuilder
+    private func userMessage(_ text: String, files: [QueuedAttachment], width: CGFloat) -> some View {
+        if !text.isEmpty || files.isEmpty {
+            UserMessageBubble(text: text.isEmpty ? "附件消息" : text, width: width, theme: theme)
+        }
+        ForEach(files) { file in
+            AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
+        }
+    }
+}
+
+private struct MessageActions: View {
+    let text: String
+    let theme: AppTheme
+    @State private var sharing = false
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button {
+                UIPasteboard.general.string = text
+                Haptic.light()
+                copied = true
+            } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 40, height: 38) }
+            .accessibilityLabel("复制回复").accessibilityIdentifier("chat.reply.copy")
+            .task(id: copied) {
+                guard copied else { return }
+                do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+                copied = false
+            }
+            Button { sharing = true } label: { Image(systemName: "square.and.arrow.up").frame(width: 40, height: 38) }
+                .accessibilityLabel("分享回复")
+        }
+        .font(.subheadline).foregroundColor(theme.textTertiary)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .sheet(isPresented: $sharing) { ShareSheet(items: [text]) }
     }
 }
 
@@ -301,6 +364,10 @@ private extension ReadingItem {
         signature.combine(decision)
         signature.combine(activityType)
         signature.combine(exitCode)
+        for item in attachments ?? [] {
+            signature.combine(item.id)
+            signature.combine(item.name)
+        }
         signature.combine(streaming)
     }
 

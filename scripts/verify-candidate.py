@@ -1,4 +1,4 @@
-"""核对 M5 定点构建的脱敏日志和 XCUITest 生成的原始 PNG。"""
+"""核对候选定点构建的脱敏日志和 XCUITest 生成的原始 PNG。"""
 
 import hashlib
 import json
@@ -12,8 +12,9 @@ import sys
 CAPTURES = {
     'iphone': {
         'testChatPreview': ['standard', 'expanded', 'long'],
-        'testCandidatePairingAndOffline': ['pairing', 'offline'],
-        'testCandidateWorkspace': ['streaming', 'approval', 'question', 'queue-edit', 'projects'],
+        'testCandidatePairingAndOffline': ['home', 'pairing', 'offline'],
+        'testCandidateWorkspace': ['streaming', 'approval', 'question', 'queue-edit', 'models', 'projects',
+                                   'settings', 'new', 'empty-thread'],
     },
     'ipad': {
         'testChatPreview': ['standard', 'long'],

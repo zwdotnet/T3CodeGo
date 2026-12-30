@@ -50,6 +50,7 @@ enum ThreadChange: Decodable, Sendable {
         case run(ThreadRun)
         case request(RuntimeRequest)
         case subagent(SubagentSummary)
+        case providerThread(ProviderThread)
         case skipped
     }
 
@@ -74,6 +75,7 @@ enum ThreadChange: Decodable, Sendable {
             case "run.created", "run.updated": mutation = .run(try event.decode(ThreadRun.self, forKey: .payload))
             case "runtime-request.updated": mutation = .request(try event.decode(RuntimeRequest.self, forKey: .payload))
             case "subagent.updated": mutation = .subagent(try event.decode(SubagentSummary.self, forKey: .payload))
+            case "provider-thread.updated": mutation = .providerThread(try event.decode(ProviderThread.self, forKey: .payload))
             default:
                 self = .event(sequence, thread, .skipped)
                 return

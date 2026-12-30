@@ -1,0 +1,306 @@
+import AgentAppCore
+import AVFoundation
+import QuickLook
+import SwiftUI
+import T3ClientCore
+import UniformTypeIdentifiers
+
+/// 每个编辑器各持有自己的任务。票据和临时文件不进入草稿，失败后保留当前选取供重试。
+@MainActor
+final class AttachmentTransferStore: ObservableObject {
+    enum Picker: String, Identifiable {
+        case camera, photos, file
+        var id: String { rawValue }
+    }
+    enum Source {
+        case image(UIImage)
+        case file(URL)
+    }
+    @Published var picker: Picker?
+    @Published private(set) var uploading = false
+    @Published private(set) var error: String?
+    private(set) var source: Source?
+    private var operation: Task<Void, Never>?
+    private var selection = UUID()
+    var blocked: Bool { uploading || source != nil }
+
+    func pick(_ choice: Picker) {
+        if choice == .camera, [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video)) {
+            error = "请在系统设置中允许访问相机。"
+            return
+        }
+        error = nil
+        picker = choice
+    }
+
+    func reset() {
+        selection = UUID()
+        operation?.cancel()
+        operation = nil
+        source = nil
+        error = nil
+        uploading = false
+    }
+
+    func start(_ content: Source, workspace: WorkspaceStore, scope: DeliveryScope, question: Bool,
+               existing: [MessageDispatch.Attachment], received: @escaping (MessageDispatch.Attachment) -> Void) {
+        guard !uploading else { return }
+        source = content
+        uploading = true
+        error = nil
+        let token = selection
+        operation = Task { [weak self] in
+            var temporary: URL?
+            defer {
+                if let temporary { try? FileManager.default.removeItem(at: temporary) }
+                if self?.selection == token { self?.uploading = false }
+            }
+            do {
+                let file: URL
+                let info: AttachmentUpload
+                switch content {
+                case .image(let image):
+                    guard let bytes = await ImagePreparer.prepareJPEGData(from: image, compress: true) else {
+                        throw T3Error.attachmentUnsupported
+                    }
+                    try Task.checkCancellation()
+                    file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+                    temporary = file
+                    try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+                    info = AttachmentUpload(type: .image, name: "照片-\(UUID().uuidString.prefix(6)).jpg",
+                                            mimeType: "image/jpeg", sizeBytes: UInt64(bytes.count))
+                case .file(let url):
+                    file = url
+                    let fields = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
+                    guard fields.isRegularFile == true, let size = fields.fileSize, size > 0 else {
+                        throw T3Error.attachmentUnsupported
+                    }
+                    let mime = fields.contentType?.preferredMIMEType ?? "application/octet-stream"
+                    let image = UploadLimits.imageTypes.contains(mime) && size <= Int(UploadLimits.imageBytes)
+                    info = AttachmentUpload(type: image ? .image : .file, name: url.lastPathComponent,
+                                            mimeType: mime, sizeBytes: UInt64(size))
+                }
+                try Task.checkCancellation()
+                guard let limits = workspace.access?.uploads, !question || limits.questions else { throw T3Error.operateDenied }
+                try limits.validate(info, with: existing)
+                let reference = try await workspace.upload(file, info: info, in: scope, question: question)
+                guard self?.selection == token, !Task.isCancelled else { return }
+                self?.source = nil
+                received(reference)
+            } catch {
+                guard self?.selection == token else { return }
+                self?.error = (error as? T3Error)?.localizedDescription ?? "上传失败，请检查文件和连接。"
+            }
+        }
+    }
+}
+
+@MainActor
+struct AttachmentActions: View {
+    @ObservedObject var transfer: AttachmentTransferStore
+    let limits: UploadLimits
+
+    var body: some View {
+        if limits.images {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button { transfer.pick(.camera) } label: { Label("拍照", systemImage: "camera") }
+            }
+            Button { transfer.pick(.photos) } label: { Label("选择图片", systemImage: "photo.on.rectangle") }
+        }
+        if limits.files != nil {
+            Button { transfer.pick(.file) } label: { Label("选择文件", systemImage: "doc") }
+        }
+    }
+}
+
+@MainActor
+struct AttachmentTray: View {
+    @ObservedObject var transfer: AttachmentTransferStore
+    let workspace: WorkspaceStore
+    let scope: DeliveryScope
+    let files: [MessageDispatch.Attachment]
+    let question: Bool
+    let append: (MessageDispatch.Attachment) -> Void
+    let remove: (String) -> Void
+    @State private var visible = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if !files.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(files) { item in
+                            HStack(spacing: 2) {
+                                AttachmentLink(workspace: workspace, scope: scope, id: item.id,
+                                               name: item.name, mimeType: item.mimeType)
+                                Button { remove(item.id) } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                                        .frame(width: 32, height: 40)
+                                }.accessibilityLabel("移除" + item.name)
+                            }
+                            .padding(.leading, 9).background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
+                        }
+                    }
+                }
+            }
+            if transfer.uploading || transfer.error != nil {
+                HStack {
+                    if transfer.uploading {
+                        ProgressView().scaleEffect(0.7)
+                        Text("正在上传…")
+                    } else if let error = transfer.error {
+                        Text(error).foregroundColor(.orange)
+                        if let source = transfer.source { Button("重试") { upload(source) } }
+                    }
+                    Spacer(minLength: 2)
+                    Button(transfer.uploading ? "取消" : "移除", action: transfer.reset)
+                }
+                .font(.footnote).frame(minHeight: 38)
+            }
+        }
+        .buttonStyle(.borderless)
+        .onAppear { visible = true }
+        .onDisappear { visible = false; transfer.reset() }
+        .sheet(item: $transfer.picker) { choice in
+            switch choice {
+            case .camera: CameraPicker { photo in upload(.image(photo)) }
+            case .photos:
+                MultiPhotoPicker(maxSelection: 1) { images in
+                    if let photo = images.first { upload(.image(photo)) }
+                }
+            case .file: DocumentPicker { url in upload(.file(url)) }
+            }
+        }
+    }
+
+    private func upload(_ source: AttachmentTransferStore.Source) {
+        guard visible else { return }
+        transfer.start(source, workspace: workspace, scope: scope, question: question, existing: files, received: append)
+    }
+}
+
+private struct CameraPicker: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let receive: (UIImage) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: CameraPicker
+        init(_ parent: CameraPicker) { self.parent = parent }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            parent.dismiss()
+            if let image = info[.originalImage] as? UIImage { parent.receive(image) }
+        }
+    }
+}
+
+private struct DocumentPicker: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let receive: (URL) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPicker
+        init(_ parent: DocumentPicker) { self.parent = parent }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { parent.dismiss() }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.dismiss()
+            if let file = urls.first { parent.receive(file) }
+        }
+    }
+}
+
+@MainActor
+struct AttachmentLink: View {
+    let workspace: WorkspaceStore
+    let scope: DeliveryScope
+    let id: String
+    let name: String
+    let mimeType: String?
+    @State private var task: Task<Void, Never>?
+    @State private var preview: LocalPreview?
+    @State private var issue: String?
+
+    var body: some View {
+        Button(action: download) {
+            HStack(spacing: 6) {
+                if task != nil { ProgressView().scaleEffect(0.7) }
+                else { Image(systemName: mimeType?.hasPrefix("image/") == true ? "photo" : "doc") }
+                Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 172, alignment: .leading)
+            }.font(.footnote).frame(minHeight: 38)
+        }
+        .accessibilityLabel("预览" + name)
+        .disabled(task != nil)
+        .onDisappear { task?.cancel() }
+        .sheet(item: $preview) { file in
+            NavigationView {
+                FilePreview(file: file.url)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { preview = nil } } }
+            }.navigationViewStyle(.stack)
+        }
+        .alert("无法打开附件", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } })) {
+            Button("好") { issue = nil }
+        } message: { Text(issue ?? "") }
+    }
+
+    private func download() {
+        guard task == nil else { return }
+        task = Task {
+            defer { task = nil }
+            do {
+                let file = try await workspace.download(id: id, name: name, mimeType: mimeType, in: scope)
+                defer { try? FileManager.default.removeItem(at: file) }
+                try Task.checkCancellation()
+                preview = try LocalPreview(file: file, name: name)
+            } catch {
+                if !Task.isCancelled { issue = (error as? T3Error)?.localizedDescription ?? "请检查连接后再试。" }
+            }
+        }
+    }
+}
+
+private final class LocalPreview: Identifiable {
+    let url: URL
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    init(file: URL, name: String) throws {
+        let leaf = (name as NSString).lastPathComponent
+        guard !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else { throw T3Error.invalidResponse }
+        url = directory.appendingPathComponent(leaf)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: file, to: url)
+    }
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+private struct FilePreview: UIViewControllerRepresentable {
+    let file: URL
+    func makeCoordinator() -> Coordinator { Coordinator(file) }
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(_ url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
+    }
+}

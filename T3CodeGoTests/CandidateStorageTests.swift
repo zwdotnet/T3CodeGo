@@ -115,6 +115,48 @@ final class CandidateStorageTests: XCTestCase {
         XCTAssertEqual(reopened.pending, saved.pending)
     }
 
+    func testNewThreadAndAttachmentIdentitiesSurviveInterruption() async throws {
+        let file = directory.appendingPathComponent("delivery.sqlite3")
+        let profile = ConnectionProfile(id: connection, baseURL: try XCTUnwrap(URL(string: "https://desktop.example")),
+                                        environmentId: "test", label: "Fixture", serverVersion: "test", requestedAccess: .interactive)
+        let db = DeliveryStore(file: file)
+        let project = ProjectID("p")!
+        let a = try await db.newThreadScope(profile: profile, project: project)
+        let b = try await db.newThreadScope(profile: profile, project: ProjectID("other")!)
+        XCTAssertNotEqual(a, b)
+        let attachment = MessageDispatch.Attachment(type: .image, id: "pending-img", name: "test.png", mimeType: "image/png", sizeBytes: 36)
+        let draft = MessageDraft(version: 1, text: "", attachments: [attachment])
+        try await db.save(draft, in: a)
+        let command = try ThreadLaunch(projectId: project, threadId: a.threadId, model: .init(instanceId: "test", model: "sample"),
+                                       runtimeMode: .approvalRequired, interactionMode: .plan,
+                                       text: draft.text, attachments: draft.attachments)
+        try await db.commitLaunch(command, in: a, draft: draft)
+        let reopened = DeliveryStore(file: file)
+        let recovered = try await reopened.newThreadScope(profile: profile, project: project)
+        let local = try await reopened.load(recovered)
+        XCTAssertEqual(a, recovered)
+        XCTAssertEqual(local.launch, command)
+        XCTAssertFalse(local.draft.hasContent)
+        XCTAssertTrue(local.pending.isEmpty)
+        do {
+            try await reopened.commitLaunch(command, in: a, draft: draft)
+            XCTFail("不能重复消费首条消息")
+        } catch T3Error.storage {}
+        try await reopened.finishLaunch(command, in: a)
+        let next = try await reopened.newThreadScope(profile: profile, project: project)
+        XCTAssertNotEqual(next, a)
+
+        try await reopened.save(draft, in: b)
+        let pending = try await reopened.enqueue(draft, in: b, mode: .queueAfterActive)
+        try await reopened.save(draft, in: b)
+        let saved = try await db.load(b)
+        XCTAssertEqual(saved.pending, [pending])
+        XCTAssertEqual(saved.pending.first?.attachments, [attachment])
+        XCTAssertFalse(saved.draft.hasContent)
+        let records = try await db.allLocalRecords()
+        XCTAssertEqual(records.map(\.id), [b])
+    }
+
     private func listing() throws -> ThreadListing {
         try history.decode(["id": "t", "projectId": "p", "title": "Fixture", "status": "idle",
                             "updatedAt": "2026-12-29T00:00:00Z"])

@@ -2,95 +2,86 @@ import AgentAppCore
 import SwiftUI
 import T3ClientCore
 
-private extension PreviewConversation {
-    var title: LocalizedStringKey {
-        self == .standard ? "preview.title" : "preview.long"
-    }
-}
-
 @MainActor
 struct RootContainerView: View {
     let storageCheck: StorageCheck
     @ObservedObject var store: WorkspaceStore
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    // 根视图只保留对象，逐帧的发布由 DrawerOffsetContainer 订阅。
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var folders = SidebarState()
     @State private var drag = DrawerDragController()
     @State private var drawerOpen = false
+    @State private var pending: Destination?
     @State private var panel: Panel?
     @State private var removing: ConnectionProfile?
     @State private var preview: PreviewConversation?
+    @State private var creationProject: ProjectID?
+    var appearance = AppearancePreferences()
+    private var theme: AppTheme { appearance.theme }
 
     private enum Panel: String, Identifiable {
-        case storage, outbox, add, pairAgain, requests, queue
+        case settings, add, pairAgain, requests, queue, details, create
         var id: String { rawValue }
     }
 
-    private var theme: AppTheme { AppTheme(isDark: colorScheme == .dark) }
+    private enum Destination {
+        case thread(UUID, ThreadListing)
+        case create(UUID, ProjectID)
+        case preview(PreviewConversation)
+    }
+
+    private var previewEnabled: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        return ProcessInfo.processInfo.arguments.contains("--preview-tests") && store.active == nil
+        #else
+        return false
+        #endif
+    }
 
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
             let split = UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular && width >= 768
-            let drawerWidth = min(width * 0.82, 336)
             Group {
                 if split {
                     HStack(spacing: 0) {
                         sidebar.frame(width: min(320, max(280, width * 0.28)))
                         Divider().ignoresSafeArea()
-                        detail(openDrawer: nil)
+                        detail(split: true)
                     }
                 } else {
-                    DrawerOffsetContainer(width: drawerWidth, isOpen: drawerOpen, theme: theme,
-                                          drag: drag, close: { finishDrag(open: false) }) {
-                        sidebar
-                    } main: {
-                        detail(openDrawer: { finishDrag(open: true) })
-                    }
-                    .background(
-                        WindowDrawerPanInstaller(
-                            isOpen: drawerOpen,
-                            isEnabled: panel == nil && removing == nil,
-                            drawerWidth: drawerWidth,
-                            onPanBegan: { drag.isDragging = true },
-                            onPanChanged: { translation in
-                                var transaction = Transaction()
-                                transaction.disablesAnimations = true
-                                withTransaction(transaction) { drag.dragTranslation = translation }
-                            },
-                            onPanEnded: { finishDrag(open: $0) }
-                        )
-                        .frame(width: 0, height: 0)
-                    )
+                    compact(width: width)
                 }
             }
-            .onChange(of: split) { active in
-                if active {
-                    drawerOpen = false
-                    drag.dragTranslation = 0
-                    drag.isDragging = false
-                }
+            .onChange(of: split) { _ in
+                finishDrag(open: false)
+                applySelection()
             }
         }
         .background(theme.background.ignoresSafeArea())
+        .preferredColorScheme(appearance.scheme.colorScheme)
         .sheet(item: $panel) { choice in
             switch choice {
-            case .storage: StorageCheckView(check: storageCheck)
-            case .outbox: LocalOutboxView(composer: store.composer, directory: store.directory, workspace: store.workspace)
+            case .settings: SettingsView(store: store, check: storageCheck)
+            case .details: ThreadInfoView(store: store)
             case .requests, .queue:
-                InteractionPanel(store: store.interactions, showsQueue: choice == .queue)
+                InteractionPanel(store: store.interactions, showsQueue: choice == .queue, workspace: store)
             case .add, .pairAgain:
                 PairingView(store: store, replacing: choice == .pairAgain ? store.active : nil) {
                     preview = nil
+                    finishDrag(open: false)
+                }
+            case .create:
+                if let creationProject, let active = store.active {
+                    NewThreadView(workspace: store, profile: active, projectID: creationProject, theme: theme)
                 }
             }
         }
-        .alert(item: $removing) { profile in
-            Alert(title: Text("移除「\(profile.label)」？"),
-                  message: Text("将删除本机授权、缓存和阅读位置。原草稿和待核对消息保留在“本机发件箱”，仅供查阅。电脑端可在 Sharing & access 撤销授权。"),
-                  primaryButton: .destructive(Text("移除")) { Task { await store.remove(profile.id) } },
-                  secondaryButton: .cancel(Text("取消")))
+        .alert(item: $removing) { profile in removalAlert(profile, store: store) }
+        .onChange(of: store.active?.id) { _ in
+            pending = nil
+            preview = nil
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background { store.suspend() }
@@ -98,249 +89,227 @@ struct RootContainerView: View {
         }
     }
 
-    private func finishDrag(open: Bool) {
-        if drawerOpen != open { Haptic.light() }
-        withAnimation(MotionCurves.drawer) {
-            drawerOpen = open
-            drag.dragTranslation = 0
-            drag.isDragging = false
+    private func compact(width: CGFloat) -> some View {
+        let drawerWidth = min(width * 0.82, 336)
+        return ZStack(alignment: .leading) {
+            sidebar.frame(width: drawerWidth)
+            DrawerCanvas(width: drawerWidth, isOpen: drawerOpen, reduceMotion: reduceMotion, drag: drag,
+                         close: { finishDrag(open: false) }, closed: applySelection) {
+                detail(split: false).frame(width: width)
+            }
         }
+        .background(
+            WindowDrawerPanInstaller(
+                isOpen: drawerOpen,
+                isEnabled: panel == nil && removing == nil,
+                drawerWidth: drawerWidth,
+                onPanBegan: {
+                    pending = nil
+                    drag.isDragging = true
+                },
+                onPanChanged: { translation in
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { drag.dragTranslation = translation }
+                },
+                onPanEnded: { finishDrag(open: $0) }
+            ).frame(width: 0, height: 0)
+        )
+    }
+
+    private func finishDrag(open: Bool) {
+        if open { pending = nil }
+        if drawerOpen != open { Haptic.light() }
+        drawerOpen = open
+        drag.dragTranslation = 0
+        drag.isDragging = false
+    }
+
+    private func choose(_ destination: Destination) {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        pending = destination
+        if drawerOpen {
+            finishDrag(open: false)
+            if reduceMotion { applySelection() }
+        } else { applySelection() }
+    }
+
+    private func applySelection() {
+        guard let destination = pending, !drawerOpen, !drag.isDragging else { return }
+        pending = nil
+        switch destination {
+        case .thread(let connection, let thread):
+            guard connection == store.active?.id else { return }
+            preview = nil
+            if store.window?.threadId != thread.id { store.open(thread) }
+        case .create(let connection, let project):
+            guard connection == store.active?.id, store.canCreateThread else { return }
+            creationProject = project
+            panel = .create
+        case .preview(let value): if previewEnabled { preview = value }
+        }
+    }
+
+    private func create(_ project: ProjectID) {
+        if let active = store.active { choose(.create(active.id, project)) }
     }
 
     private var sidebar: some View {
-        GeometryReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                sidebarContent
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
-            }
-        }
-        .background(theme.sidebarBackground.ignoresSafeArea())
+        WorkspaceSidebar(store: store, state: folders, theme: theme,
+                         add: { panel = .add }, pairAgain: { panel = .pairAgain }, remove: { removing = store.active },
+                         open: { item in if let id = store.active?.id { choose(.thread(id, item)) } },
+                         create: create, settings: { panel = .settings },
+                         toggleTheme: { appearance.scheme = theme.isDark ? .light : .dark },
+                         previewEnabled: previewEnabled, preview: { choose(.preview($0)) })
     }
 
-    private var sidebarContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(AgentAppIdentity.current.appName)
-                .font(.title2.bold())
-                .foregroundColor(theme.textPrimary)
-                .padding(.horizontal, 12)
-            WorkspaceSidebar(store: store, theme: theme, add: { panel = .add },
-                             pairAgain: { panel = .pairAgain }, remove: { removing = store.active }) { thread in
-                preview = nil
-                store.open(thread)
-                if drawerOpen { finishDrag(open: false) }
-            }
-            Divider().padding(.vertical, 4)
-            ForEach(store.active == nil ? PreviewConversation.allCases : [], id: \.self) { conversation in
-                Button {
-                    preview = conversation
-                    if drawerOpen { finishDrag(open: false) }
-                } label: {
-                    HStack {
-                        Label(conversation.title, systemImage: "bubble.left.and.bubble.right")
-                        Spacer()
-                        if conversation == .long {
-                            Text("220 条").font(.caption).foregroundColor(theme.textSecondary)
-                        }
-                    }
-                    .padding(12)
-                    .background(preview == conversation ? theme.selectedRow : Color.clear)
-                    .cornerRadius(12)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("sidebar.\(conversation.rawValue)")
-            }
-            Spacer(minLength: 0)
-            Button { panel = .outbox } label: {
-                Label("本机发件箱", systemImage: "tray").frame(minHeight: 44)
-            }
-            .padding(.horizontal, 12).accessibilityIdentifier("sidebar.outbox")
-            Button { panel = .storage } label: {
-                Label("storage.title", systemImage: "internaldrive")
-                    .frame(minHeight: 44)
-            }
-            .padding(.horizontal, 12)
-            .accessibilityIdentifier("sidebar.storage")
-            Text("\(AppVersion.fullDisplayString) · T3 v\(OrchestrationV2.version)")
-                .font(.footnote)
-                .foregroundColor(theme.textSecondary)
-                .padding(.horizontal, 12)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 18)
-    }
-
-    @ViewBuilder
-    private func detail(openDrawer: (() -> Void)?) -> some View {
+    private func detail(split: Bool) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                if let openDrawer {
-                    Button(action: openDrawer) {
-                        Image(systemName: "sidebar.left").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel(Text("sidebar.open"))
-                    .accessibilityIdentifier("navigation.drawer")
-                }
-                Group {
-                    if let preview { Text(preview.title) }
-                    else { Text(store.thread?.title ?? store.project?.title ?? store.active?.label ?? "T3CodeGo") }
-                }
-                    .font(.headline)
-                    .foregroundColor(theme.textPrimary)
-                    .lineLimit(1)
-                    .padding(.leading, openDrawer == nil ? 10 : 0)
-                    .accessibilityIdentifier("navigation.title")
-                Spacer()
-                if preview != nil {
-                    Button("preview.exit") { preview = nil }
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 8)
-                        .accessibilityIdentifier("preview.exit")
-                } else if store.active != nil {
-                    if store.loading { ProgressView().padding(.horizontal, 12) }
-                    else {
-                        Button(action: store.refresh) {
-                            Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("刷新").accessibilityIdentifier("workspace.refresh")
-                    }
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            Divider()
-            if let preview {
-                ChatPreviewView(conversation: preview, theme: theme)
-                    .id(preview)
-            } else if let host = store.active {
-                workspaceDetail(host, openDrawer: openDrawer)
+            header(split: split)
+            if let preview, previewEnabled {
+                ChatPreviewView(conversation: preview, theme: theme).id(preview)
+            } else if let host = store.active, let window = store.window {
+                conversation(host, window: window)
             } else {
-                VStack(spacing: 18) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 48, weight: .medium))
-                        .foregroundColor(.accentColor)
-                        .accessibilityHidden(true)
-                    Text("connection.empty")
-                        .font(.title2.bold())
-                        .foregroundColor(theme.textPrimary)
-                    if let issue = store.issue {
-                        Text(issue.localizedDescription).font(.footnote).foregroundColor(.red)
-                        Button("重试") { Task { await store.restore() } }
-                    }
-                    Button("添加电脑") { panel = .add }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(store.changingConnection)
-                        .accessibilityIdentifier("home.pair")
-                    Button("preview.open") { preview = .standard }
-                        .accessibilityIdentifier("home.preview")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                WorkspaceHome(store: store, theme: theme, split: split,
+                              pair: { panel = store.active == nil ? .add : .pairAgain },
+                              select: { finishDrag(open: true) }, create: create)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background.ignoresSafeArea())
+        .disabled(pending != nil || store.changingConnection)
+    }
+
+    private func header(split: Bool) -> some View {
+        ZStack {
+            HStack(spacing: 6) {
+                if store.loading || ["running", "starting", "preparing"].contains(store.thread?.status ?? "") {
+                    ProgressView().scaleEffect(0.7).frame(width: 16, height: 16)
+                }
+                if let preview {
+                    Text(preview == .standard ? "聊天预览" : "长对话预览")
+                        .accessibilityIdentifier("navigation.title")
+                } else if let thread = store.thread {
+                    Text(thread.title.isEmpty ? "未命名会话" : thread.title)
+                        .accessibilityIdentifier("navigation.title")
+                }
+            }
+            .font(.system(size: 16, weight: .semibold)).foregroundColor(theme.textPrimary)
+            .lineLimit(1).padding(.horizontal, preview == nil ? 50 : 84)
+            HStack(spacing: 0) {
+                if !split {
+                    Button { finishDrag(open: true) } label: {
+                        Image(systemName: "line.3.horizontal").frame(width: 44, height: 44)
+                    }.accessibilityLabel(Text("sidebar.open")).accessibilityIdentifier("navigation.drawer")
+                }
+                Spacer()
+                if preview != nil {
+                    Button("preview.exit") { preview = nil }.accessibilityIdentifier("preview.exit")
+                } else if store.active != nil {
+                    Menu {
+                        if store.thread != nil {
+                            Button { panel = .details } label: { Label("会话信息", systemImage: "info.circle") }
+                        }
+                        if let project = store.project, project.archivedAt == nil, store.canCreateThread {
+                            Button { create(project.id) } label: { Label("新建对话", systemImage: "square.and.pencil") }
+                        }
+                        Button(action: store.refresh) { Label("刷新", systemImage: "arrow.clockwise") }
+                        Button { panel = .settings } label: { Label("设置", systemImage: "gearshape") }
+                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                    .accessibilityLabel("更多").accessibilityIdentifier("navigation.more")
+                }
+            }
+            .foregroundColor(theme.textPrimary).font(.system(size: 18, weight: .medium))
+        }
+        .frame(height: 48).padding(.horizontal, 8)
     }
 
     @ViewBuilder
-    private func workspaceDetail(_ host: ConnectionProfile, openDrawer: (() -> Void)?) -> some View {
-        if let project = store.project {
-            HStack {
-                Label(store.thread?.worktreePath ?? project.workspaceRoot, systemImage: "folder")
-                    .truncationMode(.middle).accessibilityIdentifier("thread.workspace")
-                Spacer(minLength: 4)
-                if let selection = store.thread?.modelSelection {
-                    Text(selection.model).accessibilityIdentifier("thread.model")
-                }
-            }
-            .font(.caption).foregroundColor(theme.textSecondary).lineLimit(1)
-            .padding(.horizontal, 18).padding(.vertical, 8)
+    private func conversation(_ host: ConnectionProfile, window: ReadingWindow) -> some View {
+        let address = DeliveryScope(profile: host, threadId: window.threadId)
+        if let parent = store.parentThread {
+            Button { store.open(parent) } label: { Label("返回主会话 · " + parent.title, systemImage: "arrow.uturn.left") }
+                .font(.footnote).lineLimit(1).frame(minHeight: 38)
         }
         if store.offline || store.issue != nil || store.saveFailed {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    if store.offline {
-                        Label(store.livePhase == .reconnecting ? "连接中断 · 正在重连" : "离线 · 仅显示本机缓存",
-                              systemImage: "wifi.slash")
-                    }
-                    if let issue = store.issue { Text(issue.localizedDescription) }
-                    if store.saveFailed { Text("新内容未能写入缓存，请检查本机存储。") }
-                }
-                .font(.footnote)
-                Spacer()
+            HStack(spacing: 8) {
+                Image(systemName: store.offline ? "wifi.slash" : "exclamationmark.circle")
+                Text(status).lineLimit(2)
+                Spacer(minLength: 4)
                 Button("重试", action: store.refresh).disabled(store.loading)
             }
-            .padding(.horizontal, 18).padding(.vertical, 10)
-            .background(Color.orange.opacity(0.12))
+            .font(.footnote).padding(.horizontal, 18).padding(.vertical, 6)
+            .background(theme.warningAmber.opacity(0.1)).accessibilityIdentifier("thread.status")
         }
-        if let window = store.window {
-            ThreadReaderView(
-                connection: host.id, window: window, theme: theme, cached: store.cachedWindow,
-                canLoadHistory: store.canLoadHistory, loadingHistory: store.loadingHistory, historyIssue: store.historyIssue,
-                onEarlier: { automatic in
-                    store.loadEarlier(windowID: window.windowID, cursor: window.historyCursor, automatic: automatic)
-                },
-                onPosition: { position in
-                    store.updatePosition(position, connection: host.id, windowID: window.windowID)
-                }
-            )
-            .id(window.windowID)
-            let address = DeliveryScope(profile: host, threadId: window.threadId)
-            InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
-            ConversationComposer(store: store.composer, address: address, readOnly: host.requestedAccess == .readOnly,
-                                 runMessage: window.runUserMessageId, theme: theme)
-                .id(address)
-                .disabled(store.changingConnection)
-        } else {
-            VStack(spacing: 16) {
-                if store.loading || store.changingConnection {
-                    ProgressView(store.thread == nil ? "正在读取项目…" : "正在读取线程…")
-                } else if store.workspace == nil && store.issue != nil && !store.offline {
-                    Button("重新配对") { panel = .pairAgain }.buttonStyle(.bordered)
-                } else if store.offline && (store.thread != nil || store.workspace == nil) {
-                    Text("本机还没有此内容的缓存")
-                } else if store.workspace?.snapshot.projects.isEmpty == true {
-                    Text("这台电脑还没有项目")
-                } else if let openDrawer {
-                    Button(action: openDrawer) { Label("选择项目和线程", systemImage: "sidebar.left") }
-                        .buttonStyle(.bordered)
-                } else {
-                    Text("请从左侧选择线程")
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+        ThreadReaderView(
+            connection: host.id, window: window, theme: theme, cached: store.cachedWindow,
+            canLoadHistory: store.canLoadHistory, loadingHistory: store.loadingHistory, historyIssue: store.historyIssue,
+            onEarlier: { automatic in
+                store.loadEarlier(windowID: window.windowID, cursor: window.historyCursor, automatic: automatic)
+            },
+            onPosition: { position in
+                store.updatePosition(position, connection: host.id, windowID: window.windowID)
+            },
+            workspace: store, address: address, interactions: store.interactions, openQueue: { panel = .queue }
+        ).id(window.windowID)
+        InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
+        ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,
+                             info: { panel = .details }, create: create)
+            .id(address)
+    }
+
+    private var status: String {
+        if store.saveFailed { return "缓存写入失败，请检查存储空间" }
+        if store.offline { return store.livePhase == .reconnecting ? "连接中断 · 正在重连" : "离线 · 仅显示本机缓存" }
+        return store.issue?.localizedDescription ?? ""
     }
 }
 
-/// 仅这个容器观察逐帧拖动。侧栏固定在 x=0，主画布和遮罩一起移动。
-private struct DrawerOffsetContainer<Sidebar: View, Main: View>: View {
+/// 手势只更新外层位移。聊天列表、标题和输入栏构成同一固定宽度画布。
+private struct DrawerCanvas<Content: View>: View {
     let width: CGFloat
     let isOpen: Bool
-    let theme: AppTheme
+    let reduceMotion: Bool
     @ObservedObject var drag: DrawerDragController
     let close: () -> Void
-    @ViewBuilder let sidebar: () -> Sidebar
-    @ViewBuilder let main: () -> Main
+    let closed: () -> Void
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
         let offset = min(width, max(0, (isOpen ? width : 0) + drag.dragTranslation))
-        let progress = offset / max(1, width)
-        ZStack(alignment: .leading) {
-            theme.sidebarBackground.ignoresSafeArea()
-            sidebar()
-                .frame(width: width)
-                .opacity(0.35 + 0.65 * progress)
-            main()
-                .overlay(
-                    Color.black.opacity(0.45 * progress)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(isOpen)
-                        .onTapGesture(perform: close)
-                )
-                .offset(x: offset)
-                .shadow(color: Color.black.opacity(0.35 * progress), radius: 18, x: -4)
-        }
-        .animation(drag.isDragging ? nil : MotionCurves.drawer, value: isOpen)
+        content()
+            .transaction { transaction in transaction.animation = nil }
+            .modifier(CanvasMotion(distance: offset, width: width, open: isOpen, close: close, closed: closed))
+            .animation(drag.isDragging || reduceMotion ? nil : MotionCurves.drawer, value: offset)
+    }
+}
+
+private struct CanvasMotion: AnimatableModifier {
+    var distance: CGFloat
+    let width: CGFloat
+    let open: Bool
+    let close: () -> Void
+    let closed: () -> Void
+
+    var animatableData: CGFloat {
+        get { distance }
+        set { distance = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let progress = min(1, max(0, distance / max(1, width)))
+        content
+            .overlay(
+                Color.black.opacity(0.5 * progress).ignoresSafeArea()
+                    .contentShape(Rectangle()).allowsHitTesting(open || distance > 0)
+                    .onTapGesture(perform: close)
+            )
+            .shadow(color: Color.black.opacity(0.3 * progress), radius: 16, x: -4)
+            .offset(x: distance)
+            .transaction { transaction in transaction.animation = nil }
+            .onChange(of: distance) { position in
+                if !open && position == 0 { closed() }
+            }
     }
 }

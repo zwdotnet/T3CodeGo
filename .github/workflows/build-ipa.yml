@@ -35,11 +35,11 @@ on:
         type: boolean
         default: false
       candidate_only:
-        description: M5 候选包，定点检查契约、升级恢复和两种模拟器截图
+        description: 界面改造候选，定点检查会话、模型、附件、草稿和双端截图
         type: boolean
         default: false
       candidate_case:
-        description: M5 失败项复验，单任务可选 build、storage、ui 或单个测试方法名
+        description: 候选失败项复验，单任务可选 build、storage、ui 或单个测试方法名
         type: string
         default: ''
   pull_request:

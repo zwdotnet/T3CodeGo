@@ -18,7 +18,7 @@ struct StorageCheckView: View {
                     Text(AppLogger.shared.relativeDisplayPath)
                     Text("通知前缀 · \(AgentAppIdentity.current.notificationPrefix)")
                 }
-                Section(footer: Text("写入一份独立测试配置，重启后可在这里核对配置、钥匙串和 SQLite 缓存。")) {
+                Section(footer: Text("只写入或移除独立测试记录。重启应用后回到此页，核对偏好设置、钥匙串和 SQLite 是否能读回同一份记录。")) {
                     switch status {
                     case .none:
                         ProgressView()

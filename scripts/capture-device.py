@@ -16,7 +16,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = {
     'startup': 'iPad 竖屏启动卡住时截图，正常进入按 s 跳过',
-    'version': '侧栏 → 本机存储检查，显示版本和构建号',
+    'version': '侧栏 → 设置 → 关于与诊断，显示版本和构建号',
+    'home': '初始页或已连接的项目选择页',
+    'settings': '设置中的外观与排版',
     'pairing': '确认电脑页，隐藏链接、二维码和个人信息',
     'projects': '隔离测试项目列表',
     'thread': '普通测试会话与代码',
@@ -28,6 +30,9 @@ SCENES = {
     'question': '提问与选择',
     'offline': '离线待核对与草稿',
     'keyboard': '键盘与输入栏',
+    'new': '新建对话页，使用测试项目',
+    'models': '当前测试会话的模型与推理选项',
+    'attachments': '脱敏附件预览或上传异常',
 }
 
 

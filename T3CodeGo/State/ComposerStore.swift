@@ -22,6 +22,7 @@ final class ComposerStore: ObservableObject {
     @Published private(set) var restored = false
     @Published private(set) var availability = Availability.syncing
     @Published private(set) var pending: [MessageDispatch] = []
+    @Published private(set) var pendingLaunch: ThreadLaunch?
     @Published private(set) var committing = false
     @Published private(set) var sending: MessageID?
     @Published private(set) var submitted = Set<MessageID>()
@@ -49,11 +50,10 @@ final class ComposerStore: ObservableObject {
     init(storage: DeliveryStore = DeliveryStore()) { self.storage = storage }
 
     private var available: Bool { restored && !committing && sending == nil && checking == nil }
-    private var hasText: Bool { !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var queueAvailable: Bool { availability == .busy && interruptible != nil && interrupting == nil && available }
     var canStart: Bool { availability == .ready && available }
-    var canSend: Bool { canStart && hasText }
-    var canQueue: Bool { queueAvailable && hasText }
+    var canSend: Bool { canStart && draft.hasContent }
+    var canQueue: Bool { queueAvailable && draft.hasContent }
     var canCheck: Bool { channel != nil && sending == nil && checking == nil && !committing && !storageIssue }
 
     func select(_ next: DeliveryScope?) {
@@ -64,6 +64,7 @@ final class ComposerStore: ObservableObject {
         restored = false
         draft = .empty
         pending = []
+        pendingLaunch = nil
         committing = false
         issue = nil
         storageIssue = false
@@ -135,6 +136,7 @@ final class ComposerStore: ObservableObject {
                 guard selection == token else { return }
                 draft = unsaved[address] ?? local.draft
                 pending = local.pending
+                pendingLaunch = local.launch
                 restored = true
                 storageIssue = unsaved[address] != nil
                 reconcile()
@@ -145,10 +147,72 @@ final class ComposerStore: ObservableObject {
     }
 
     func edit(_ text: String, in address: DeliveryScope) {
-        guard scope == address, restored, text != draft.text else { return }
-        draft = MessageDraft(version: draft.version + 1, text: text)
+        guard text != draft.text else { return }
+        update(text: text, attachments: draft.attachments, in: address)
+    }
+
+    func attach(_ attachment: MessageDispatch.Attachment, in address: DeliveryScope) {
+        guard !committing, !draft.attachments.contains(where: { $0.id == attachment.id }) else { return }
+        update(text: draft.text, attachments: draft.attachments + [attachment], in: address)
+    }
+
+    func removeAttachment(_ id: String, in address: DeliveryScope) {
+        guard !committing, draft.attachments.contains(where: { $0.id == id }) else { return }
+        update(text: draft.text, attachments: draft.attachments.filter { $0.id != id }, in: address)
+    }
+
+    private func update(text: String, attachments: [MessageDispatch.Attachment], in address: DeliveryScope) {
+        guard scope == address, restored else { return }
+        draft = MessageDraft(version: draft.version + 1, text: text, attachments: attachments)
         unsaved[address] = draft
         save(draft, in: address)
+    }
+
+    func launch(project: ProjectID, model: ThreadListing.Model, runtime: RuntimeMode, interaction: InteractionMode,
+                perform: (ThreadLaunch, DeliveryScope) async throws -> Void) async -> Bool {
+        guard let scope, available, pendingLaunch != nil || draft.hasContent else { return false }
+        let token = selection
+        let original = draft
+        issue = nil
+        committing = true
+        defer { if selection == token { committing = false } }
+        do {
+            await disk?.value
+            guard selection == token else { return false }
+            let command: ThreadLaunch
+            if let pendingLaunch {
+                guard pendingLaunch.projectId == project else { throw T3Error.threadMismatch }
+                command = pendingLaunch
+            } else {
+                command = try ThreadLaunch(projectId: project, threadId: scope.threadId, model: model,
+                                           runtimeMode: runtime, interactionMode: interaction, text: original.text,
+                                           attachments: original.attachments)
+                try await storage.commitLaunch(command, in: scope, draft: original)
+                guard selection == token else { return false }
+                unsaved[scope] = nil
+                draft = MessageDraft(version: original.version, text: "")
+                pendingLaunch = command
+            }
+            do {
+                try await perform(command, scope)
+            } catch T3Error.commandRejected {
+                try await storage.finishLaunch(command, in: scope, rejected: true)
+                let saved = try await storage.load(scope)
+                guard selection == token else { return false }
+                pendingLaunch = nil
+                draft = saved.draft
+                throw T3Error.commandRejected
+            }
+            try await storage.finishLaunch(command, in: scope)
+            guard selection == token else { return false }
+            pendingLaunch = nil
+            return true
+        } catch {
+            guard selection == token else { return false }
+            issue = error as? T3Error ?? .network
+            if issue == .storage { storageIssue = true }
+            return false
+        }
     }
 
     private func save(_ value: MessageDraft, in address: DeliveryScope) {

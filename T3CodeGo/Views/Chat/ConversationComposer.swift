@@ -1,104 +1,315 @@
 import AgentAppCore
 import SwiftUI
 import T3ClientCore
-import UIKit
 
 @MainActor
 struct ConversationComposer: View {
     @ObservedObject var store: ComposerStore
+    @ObservedObject var workspace: WorkspaceStore
     let address: DeliveryScope
-    let readOnly: Bool
-    let runMessage: MessageID?
     let theme: AppTheme
+    var info: (() -> Void)?
+    var create: ((ProjectID) -> Void)?
+    var newProject: ProjectSummary?
+    var created: (() -> Void)?
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var transfer = AttachmentTransferStore()
+    @StateObject private var voice = DictationStore()
+    @State private var options = NewThreadOptions()
+    @State private var page: ThreadOptionsView.Page?
     @State private var height: CGFloat = 36
     @State private var composing = false
     @State private var selected: MessageID?
 
+    private var selection: ThreadListing.Model? {
+        if let newProject { return options.model ?? workspace.catalog?.defaultSelection(in: newProject) }
+        return workspace.thread?.modelSelection
+    }
+    private var cwd: String { newProject?.workspaceRoot ?? workspace.thread?.worktreePath ?? workspace.project?.workspaceRoot ?? "" }
+    private var limited: Bool { workspace.active?.requestedAccess == .readOnly || store.availability == .readOnly || workspace.access?.canOperate == false }
+    private var blocked: Bool { composing || voice.recording || voice.waiting || transfer.blocked || store.committing }
+    private var running: RunID? { newProject == nil ? store.interruptible : nil }
+    private var canSend: Bool {
+        if newProject != nil {
+            return workspace.canCreateThread && selection?.configured == true && store.draft.hasContent && !blocked
+        }
+        return store.canSend && !blocked
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if store.storageIssue {
-                HStack {
-                    Text("本机发件箱读写失败，请检查可用空间。")
-                    Spacer()
-                    Button("重试", action: store.retryStorage)
+            notices
+            if let command = store.pendingLaunch, newProject != nil {
+                pendingLaunch(command)
+            } else if limited || store.availability == .archived {
+                Button { page = .execution } label: {
+                    Label(limited ? "当前连接只读 · 查看权限" : "已归档 · 查看权限", systemImage: "lock")
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .foregroundColor(theme.dangerRed)
-            }
-            if let issue = store.issue {
-                Text(issue.localizedDescription).foregroundColor(theme.warningAmber)
-            }
-            if let pending = store.pending.first(where: { $0.messageId == selected }) ?? store.pending.last {
-                pendingRow(pending)
-            } else if let id = store.delivered, runMessage == nil || runMessage == id {
-                Label("已送达", systemImage: "checkmark.circle")
-                    .foregroundColor(theme.textSecondary).accessibilityIdentifier("composer.delivered")
-            }
-            if readOnly || store.availability == .readOnly {
-                Label("只读授权", systemImage: "lock")
-            } else if store.availability == .archived {
-                Label("已归档", systemImage: "archivebox")
             } else if store.restored {
-                HStack(alignment: .bottom, spacing: 6) {
+                commandSuggestions
+                VStack(spacing: 0) {
+                    AttachmentTray(transfer: transfer, workspace: workspace, scope: address,
+                                   files: store.draft.attachments, question: false,
+                                   append: { store.attach($0, in: address) },
+                                   remove: { store.removeAttachment($0, in: address) })
+                        .padding(.horizontal, 12)
+                        .disabled(store.committing)
                     editor
-                    if let run = store.interruptible {
-                        Button { store.queue(in: address, after: run) } label: {
-                            Text("排队").font(.body.weight(.medium))
-                                .foregroundColor(store.canQueue && !composing ? theme.accent : theme.textTertiary)
-                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    GeometryReader { geometry in
+                        controls(compact: geometry.size.width < 318)
+                    }.frame(height: 44)
+                }
+                .padding(.top, 7).padding(.bottom, 6).padding(.horizontal, 6)
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(theme.composerBackground))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(theme.border, lineWidth: 1))
+                if newProject == nil, let usage = workspace.contextUsage {
+                    HStack(spacing: 12) {
+                        if let tools = usage.toolUses {
+                            Label("\(tools) 次工具调用", systemImage: "wrench.and.screwdriver")
                         }
-                        .disabled(!store.canQueue || composing)
-                        .accessibilityLabel("加入队列").accessibilityIdentifier("composer.queue")
-                        Button { store.interrupt(run, in: address) } label: {
-                            if store.interrupting != nil { ProgressView().frame(width: 44, height: 44) }
-                            else { icon("stop.circle.fill").foregroundColor(theme.dangerRed) }
+                        Spacer(minLength: 0)
+                        Text("上下文 \(usage.usedTokens) tok")
+                        if let percent = usage.percent {
+                            HStack(spacing: 4) {
+                                ZStack {
+                                    Circle().stroke(theme.border, lineWidth: 2)
+                                    Circle().trim(from: 0, to: CGFloat(percent) / 100)
+                                        .stroke(theme.textSecondary, lineWidth: 2).rotationEffect(.degrees(-90))
+                                }.frame(width: 12, height: 12)
+                                Text("\(percent)%")
+                            }
                         }
-                        .disabled(store.interrupting != nil)
-                        .accessibilityLabel(store.interrupting == nil ? "中断当前运行" : "等待中断结果")
-                        .accessibilityIdentifier("composer.interrupt")
-                    } else {
-                        Button { store.submit(in: address) } label: {
-                            if store.committing || store.sending != nil { ProgressView().frame(width: 44, height: 44) }
-                            else { icon("arrow.up.circle.fill").foregroundColor(store.canSend && !composing ? theme.accent : theme.textTertiary) }
-                        }
-                        .disabled(!store.canSend || composing)
-                        .accessibilityLabel("发送消息").accessibilityIdentifier("composer.send")
                     }
+                    .font(.caption2).lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, 6)
+                    .accessibilityIdentifier("composer.context")
                 }
             }
         }
-        .font(.footnote)
-        .foregroundColor(theme.textSecondary)
-        .padding(.leading, 16).padding(.trailing, 12).padding(.bottom, 8)
+        .font(.footnote).foregroundColor(theme.textSecondary)
+        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(item: $page) { page in
+            ThreadOptionsView(page: page, workspace: workspace, scope: address, project: newProject, options: $options)
+        }
+        .onChange(of: store.draft.text.hasPrefix("/")) { if $0 { workspace.loadModels() } }
+        .onChange(of: workspace.livePhase) { phase in
+            if phase == .synchronized && store.draft.text.hasPrefix("/") { workspace.loadModels() }
+        }
+        .onChange(of: limited) { readOnly in
+            if readOnly {
+                voice.stop()
+                transfer.reset()
+            }
+        }
+        .onChange(of: scenePhase) { if $0 == .background { voice.stop() } }
+        .onDisappear { voice.stop() }
     }
 
-    private func icon(_ name: String) -> some View {
-        Image(systemName: name).font(.system(size: 32))
-            .frame(width: 44, height: 44).contentShape(Rectangle())
+    @ViewBuilder
+    private var notices: some View {
+        if store.storageIssue {
+            HStack {
+                Text("草稿或待核对消息保存失败，请检查可用空间。")
+                Spacer()
+                Button("重试", action: store.retryStorage)
+            }.foregroundColor(theme.dangerRed)
+        }
+        if let issue = store.issue, issue != .storage {
+            Text(issue.localizedDescription).foregroundColor(theme.warningAmber)
+        }
+        if let message = voice.error {
+            HStack {
+                Text(message)
+                Spacer()
+                Button { voice.error = nil } label: { Image(systemName: "xmark.circle") }.accessibilityLabel("关闭语音提示")
+            }
+        }
+        if let pending = store.pending.first(where: { $0.messageId == selected }) ?? store.pending.last {
+            pendingRow(pending)
+                .padding(.horizontal, 10).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 14).fill(theme.warningAmber.opacity(0.09)))
+        }
+        if let newProject, selection == nil, !workspace.loadingModels, store.pendingLaunch == nil {
+            Button { page = .models } label: {
+                Label("为「\(newProject.title)」选择模型", systemImage: "cpu").frame(minHeight: 34)
+            }.foregroundColor(theme.accent)
+        }
     }
 
     private var placeholder: String {
+        if newProject != nil { return "输入第一条消息" }
         switch store.availability {
         case .syncing: return "同步中，可编辑草稿"
         case .offline: return "离线草稿"
         case .busy: return "编辑下一条消息"
-        default: return "输入消息"
+        default: return "发消息或创建任务，/ 调用指令"
         }
     }
 
     private var editor: some View {
         ZStack(alignment: .leading) {
             if store.draft.text.isEmpty && !composing {
-                Text(placeholder).font(.body).foregroundColor(theme.textTertiary).lineLimit(1).allowsHitTesting(false)
+                Text(voice.recording ? "正在听写…" : placeholder).font(theme.font(16))
+                    .foregroundColor(theme.textTertiary).lineLimit(1).allowsHitTesting(false)
             }
             MessageEditor(text: Binding(get: { store.draft.text }, set: { store.edit($0, in: address) }),
                           height: $height, composing: $composing, theme: theme)
-                .frame(height: height).clipped()
+                .frame(height: height).clipped().disabled(voice.recording || voice.waiting || store.committing)
                 .accessibilityIdentifier("composer.input")
         }
-        .padding(.horizontal, 14).padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 21, style: .continuous).fill(theme.composerBackground))
-        .overlay(RoundedRectangle(cornerRadius: 21, style: .continuous).stroke(theme.border, lineWidth: 0.5))
+        .padding(.horizontal, 12).padding(.bottom, 4)
+    }
+
+    private func controls(compact: Bool) -> some View {
+        HStack(spacing: 0) {
+            Menu {
+                if let limits = workspace.access?.uploads, workspace.canCreateThread, !transfer.blocked {
+                    AttachmentActions(transfer: transfer, limits: limits)
+                }
+                if compact {
+                    Button { page = .execution } label: { Label("权限与模式", systemImage: "shield") }
+                    Button(action: toggleVoice) { Label(voice.recording ? "结束听写" : "设备端听写", systemImage: "mic") }
+                        .disabled(composing || store.committing)
+                }
+                if let create, let project = workspace.project, project.archivedAt == nil, workspace.canCreateThread {
+                    Button { create(project.id) } label: { Label("新建对话", systemImage: "square.and.pencil") }
+                }
+                if let info { Button(action: info) { Label("会话信息", systemImage: "info.circle") } }
+                Button { page = .models } label: { Label("模型与推理", systemImage: "cpu") }
+            } label: {
+                Image(systemName: "plus").font(.system(size: 17, weight: .medium)).foregroundColor(theme.textPrimary)
+                    .frame(width: 32, height: 32).background(Circle().fill(theme.surfaceElevated))
+                    .frame(width: 42, height: 44)
+            }.accessibilityLabel("更多输入操作").accessibilityIdentifier("composer.more")
+            if !compact { permissionAction }
+            if !compact || voice.recording || voice.waiting { microphoneAction }
+            Spacer(minLength: 2)
+            modelButton
+            if let run = running {
+                if store.draft.hasContent || composing {
+                    Button("排队") { store.queue(in: address, after: run) }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(store.canQueue && !blocked ? theme.accent : theme.textTertiary)
+                        .frame(width: 44, height: 44).disabled(!store.canQueue || blocked)
+                        .accessibilityLabel("加入队列").accessibilityIdentifier("composer.queue")
+                }
+                Button { store.interrupt(run, in: address) } label: {
+                    if store.interrupting != nil { ProgressView().frame(width: 44, height: 44) }
+                    else { roundIcon("stop.fill", color: theme.dangerRed) }
+                }
+                .disabled(store.interrupting != nil)
+                .accessibilityLabel(store.interrupting == nil ? "中断当前运行" : "等待中断结果")
+                .accessibilityIdentifier("composer.interrupt")
+            } else {
+                Button(action: send) {
+                    if store.committing || store.sending != nil { ProgressView().frame(width: 44, height: 44) }
+                    else { roundIcon("arrow.up", color: canSend ? theme.accent : theme.textTertiary.opacity(0.5)) }
+                }
+                .disabled(!canSend).accessibilityLabel("发送消息").accessibilityIdentifier("composer.send")
+            }
+        }.buttonStyle(.plain)
+    }
+
+    private var permissionAction: some View {
+        let full = newProject == nil ? workspace.thread?.runtimeMode == RuntimeMode.fullAccess.rawValue : options.runtime == .fullAccess
+        let plan = newProject == nil ? workspace.thread?.interactionMode == InteractionMode.plan.rawValue : options.interaction == .plan
+        return Button { page = .execution } label: {
+            Label("权限与模式", systemImage: plan ? "list.bullet.rectangle" : (full ? "shield.fill" : "shield.lefthalf.filled"))
+                .labelStyle(.iconOnly).font(.system(size: 17)).foregroundColor(full ? theme.warningAmber : theme.textSecondary)
+                .frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("composer.permissions")
+    }
+
+    private func toggleVoice() {
+        if voice.recording || voice.waiting { voice.stop(); return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        voice.start(store: store, in: address)
+    }
+
+    private var microphoneAction: some View {
+        Button(action: toggleVoice) {
+            if voice.waiting { ProgressView().frame(width: 40, height: 44) }
+            else {
+                Label(voice.recording ? "结束听写" : "设备端听写", systemImage: voice.recording ? "waveform.circle.fill" : "mic")
+                    .labelStyle(.iconOnly).font(.system(size: 17)).foregroundColor(voice.recording ? theme.dangerRed : theme.textSecondary)
+                    .frame(width: 40, height: 44).contentShape(Rectangle())
+            }
+        }
+        .disabled(composing || store.committing).accessibilityIdentifier("composer.mic")
+    }
+
+    private var modelButton: some View {
+        Button { page = .models } label: {
+            HStack(spacing: 4) {
+                Text(selection?.model ?? "选择模型").lineLimit(1).truncationMode(.middle)
+                if let effort = reasoningLabel {
+                    Text(effort).foregroundColor(.purple).lineLimit(1).layoutPriority(1)
+                }
+                Image(systemName: "chevron.down").font(.caption2)
+            }.font(.system(size: 13, weight: .medium)).frame(minHeight: 44).padding(.horizontal, 5)
+        }
+        .accessibilityIdentifier("composer.model")
+    }
+
+    private var reasoningLabel: String? {
+        guard let selection else { return nil }
+        if let descriptor = workspace.catalog?.reasoning(for: selection, in: cwd).first,
+           let value = selection.value(for: descriptor.id) {
+            return descriptor.options?.first(where: { $0.id == value })?.label ?? value
+        }
+        return selection.value(for: "reasoningEffort") ?? selection.value(for: "reasoning_effort")
+    }
+
+    @ViewBuilder
+    private var commandSuggestions: some View {
+        let text = store.draft.text
+        if !composing, text.hasPrefix("/"), !text.contains(where: \.isWhitespace),
+           workspace.livePhase == .synchronized, let provider = workspace.catalog?.provider(for: selection) {
+            let matches = provider.commands(in: cwd).filter { $0.token.lowercased().hasPrefix(text.lowercased()) }
+            if !matches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(matches) { command in
+                            Button { store.edit(command.token + " ", in: address) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(command.token).font(.subheadline.weight(.medium)).foregroundColor(theme.accent)
+                                    if let description = command.description { Text(description).lineLimit(1) }
+                                }.frame(maxWidth: 180, minHeight: 40, alignment: .leading)
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 12).fill(theme.surfaceElevated))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func roundIcon(_ symbol: String, color: Color) -> some View {
+        Image(systemName: symbol).font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+            .frame(width: 36, height: 36).background(Circle().fill(color)).frame(width: 44, height: 44)
+    }
+
+    private func send() {
+        guard let project = newProject else { store.submit(in: address); return }
+        guard let model = store.pendingLaunch?.modelSelection ?? selection else { page = .models; return }
+        Task {
+            if await store.launch(project: project.id, model: model, runtime: options.runtime,
+                                  interaction: options.interaction, perform: workspace.launch) { created?() }
+        }
+    }
+
+    private func pendingLaunch(_ command: ThreadLaunch) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("首条消息待核对").font(.subheadline.weight(.medium))
+            Text(verbatim: command.initialMessage.text).lineLimit(4).textSelection(.enabled)
+            ForEach(command.initialMessage.attachments) { item in Label(item.name, systemImage: "paperclip") }
+            Button("核对并继续创建", action: send).disabled(!workspace.canCreateThread || store.committing)
+                .buttonStyle(.bordered).accessibilityIdentifier("new.verify")
+        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 18).fill(theme.composerBackground))
     }
 
     private func pendingRow(_ command: MessageDispatch) -> some View {
@@ -107,7 +318,7 @@ struct ConversationComposer: View {
             if store.pending.count > 1 {
                 Menu {
                     ForEach(store.pending, id: \.messageId) { item in
-                        Button { selected = item.messageId } label: { Text(verbatim: String(item.text.prefix(48))) }
+                        Button { selected = item.messageId } label: { Text(verbatim: item.text.isEmpty ? (item.attachments.first?.name ?? "附件") : String(item.text.prefix(48))) }
                     }
                 } label: {
                     Label("\(store.pending.count)", systemImage: "tray.full")
@@ -116,7 +327,7 @@ struct ConversationComposer: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(pendingStatus(id)).fontWeight(.medium)
-                Text(verbatim: command.text).lineLimit(1).privacySensitive()
+                Text(verbatim: command.text.isEmpty ? command.attachments.map(\.name).joined(separator: "、") : command.text).lineLimit(1).privacySensitive()
             }
             Spacer(minLength: 0)
             if store.checking == id || store.sending == id {
@@ -138,89 +349,5 @@ struct ConversationComposer: View {
         if store.delivered == id { return "已送达" }
         if store.retryable == id { return "历史中未找到 · 待核对" }
         return store.submitted.contains(id) ? "已提交 · 待核对" : "待核对"
-    }
-}
-
-/// iOS 15 原生多行输入，使用实际可用宽度测量。中文候选仍在组合时保留 UIKit 的选区。
-@MainActor
-struct MessageEditor: UIViewRepresentable {
-    @Binding var text: String
-    @Binding var height: CGFloat
-    @Binding var composing: Bool
-    let theme: AppTheme
-
-    final class Editor: UITextView {
-        var widthChanged: ((UITextView) -> Void)?
-        private var measuredWidth: CGFloat = 0
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            guard bounds.width > 0, abs(measuredWidth - bounds.width) > 0.5 else { return }
-            measuredWidth = bounds.width
-            widthChanged?(self)
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeUIView(context: Context) -> Editor {
-        makeEditor(coordinator: context.coordinator)
-    }
-
-    func makeEditor(coordinator: Coordinator) -> Editor {
-        let view = Editor()
-        view.delegate = coordinator
-        view.accessibilityIdentifier = "composer.input"
-        view.accessibilityLabel = "消息内容"
-        view.font = .preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
-        view.backgroundColor = .clear
-        view.textContainerInset = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
-        view.textContainer.lineFragmentPadding = 0
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.widthChanged = { [weak coordinator] view in coordinator?.measure(view) }
-        return view
-    }
-
-    func updateUIView(_ view: Editor, context: Context) {
-        context.coordinator.owner = self
-        view.textColor = UIColor(theme.textPrimary)
-        view.tintColor = UIColor(theme.accent)
-        if view.markedTextRange == nil, view.text != text {
-            view.text = text
-            context.coordinator.measure(view)
-        }
-    }
-
-    static func dismantleUIView(_ view: Editor, coordinator: Coordinator) {
-        view.delegate = nil
-        view.widthChanged = nil
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate {
-        var owner: MessageEditor
-        private var nextHeight: CGFloat = 36
-
-        init(_ owner: MessageEditor) { self.owner = owner }
-
-        func textViewDidChange(_ textView: UITextView) {
-            owner.composing = textView.markedTextRange != nil
-            if !owner.composing { owner.text = textView.text ?? "" }
-            measure(textView)
-        }
-
-        func measure(_ view: UITextView) {
-            guard view.bounds.width > 0 else { return }
-            let fitting = view.sizeThatFits(CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude))
-            let value = min(132, max(36, ceil(fitting.height)))
-            view.showsVerticalScrollIndicator = fitting.height > 132
-            guard value != nextHeight else { return }
-            nextHeight = value
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.nextHeight == value else { return }
-                self.owner.height = value
-            }
-        }
     }
 }

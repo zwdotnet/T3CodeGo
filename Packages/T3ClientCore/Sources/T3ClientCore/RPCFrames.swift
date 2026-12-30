@@ -15,10 +15,18 @@ enum RPCStream: Hashable, Sendable {
     case command(CommandID)
 }
 
+enum RPCReply: Sendable {
+    case sequence(UInt64)
+    case catalog(ModelCatalog)
+    case ticket(AttachmentTicket)
+    case launched(LaunchReceipt)
+}
+
 /// 一个路由表只属于一条 socket。注销的请求连 values 都不再解码。
 struct RPCSubscriptions: Sendable {
     private var counter: UInt64 = 0
     private var active: [RPCStream: String] = [:]
+    private var methods: [CommandID: String] = [:]
 
     subscript(_ stream: RPCStream) -> String? { active[stream] }
 
@@ -28,7 +36,10 @@ struct RPCSubscriptions: Sendable {
 
     mutating func retire(_ command: CommandID) {
         active[.command(command)] = nil
+        methods[command] = nil
     }
+
+    fileprivate func method(_ id: CommandID) -> String? { methods[id] }
 
     mutating func start<T: RPCPayload>(_ stream: RPCStream, _ payload: T) throws -> Data {
         guard active[stream] == nil else { throw T3Error.liveProtocol }
@@ -36,11 +47,13 @@ struct RPCSubscriptions: Sendable {
         let request = RPCRequest(id: counter, payload: payload)
         let encoded = try JSONEncoder().encode(request)
         active[stream] = request.id
+        if case .command(let id) = stream { methods[id] = T.method }
         return encoded
     }
 
     mutating func cancel(_ stream: RPCStream) throws -> Data? {
         guard let id = active.removeValue(forKey: stream) else { return nil }
+        if case .command(let command) = stream { methods[command] = nil }
         return try JSONEncoder().encode(RPCControl("Interrupt", id))
     }
 
@@ -57,6 +70,7 @@ enum RPCFrame: Decodable, Sendable {
     case thread(String, [ThreadChange])
     case exit(RPCStream, T3Error?)
     case receipt(CommandID, Result<UInt64, T3Error>)
+    case reply(CommandID, RPCReply)
     case ping, pong, retired
 
     fileprivate static let routingKey = CodingUserInfoKey(rawValue: "dev.t3codego.rpc.subscriptions")!
@@ -111,8 +125,22 @@ enum RPCFrame: Decodable, Sendable {
                     switch exit._tag {
                     case "Success":
                         let body = try fields.nestedContainer(keyedBy: Keys.self, forKey: .exit)
-                        let value = try body.nestedContainer(keyedBy: Keys.self, forKey: .value)
-                        self = .receipt(command, .success(try value.decode(UInt64.self, forKey: .sequence)))
+                        do {
+                            switch requests.method(command) {
+                            case ReadModelCatalog.method:
+                                self = .reply(command, .catalog(try body.decode(ModelCatalog.self, forKey: .value)))
+                            case AttachmentUpload.method, ReadAttachment.method:
+                                self = .reply(command, .ticket(try body.decode(AttachmentTicket.self, forKey: .value)))
+                            case ThreadLaunch.method:
+                                self = .reply(command, .launched(try body.decode(LaunchReceipt.self, forKey: .value)))
+                            default:
+                                let value = try body.nestedContainer(keyedBy: Keys.self, forKey: .value)
+                                self = .receipt(command, .success(try value.decode(UInt64.self, forKey: .sequence)))
+                            }
+                        } catch {
+                            // 辅助请求失败不能中断已订阅的聊天流。
+                            self = .receipt(command, .failure(.invalidResponse))
+                        }
                     case "Failure": self = .receipt(command, .failure(exit.denial(legacy: .operateDenied) ?? .commandRejected))
                     default: throw T3Error.liveProtocol
                     }

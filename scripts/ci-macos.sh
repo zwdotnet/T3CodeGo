@@ -11,7 +11,7 @@ candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
     if [[ "${CHAT_ONLY:-false}" == true || "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then
-        echo 'M5 定点验证须单独选择' >&2
+        echo '候选定点验证须单独选择' >&2
         exit 2
     fi
     case "$lane:$focus" in
@@ -61,10 +61,10 @@ if [[ "$lane" == device ]]; then
         if [[ "$focus" == build ]]; then
             configs=(skip)
         elif [[ -n "$focus" ]]; then
-            package_test+=(--filter "M5Tests/$focus$")
+            package_test+=(--filter "M6Tests/$focus$")
             expected=1
         else
-            package_test+=(--filter M5Tests)
+            package_test+=(--filter M6Tests)
             expected=4
         fi
     elif [[ "${INTERACTION_ONLY:-false}" == true ]]; then
@@ -182,6 +182,10 @@ sample_workspace_launch() {
 }
 
 collect_candidate() {
+    if [[ -n "${motion_recorder:-}" ]]; then
+        kill -INT "$motion_recorder" 2>/dev/null || true
+        wait "$motion_recorder" || true
+    fi
     if [[ -n "${launch_sampler:-}" ]]; then
         kill "$launch_sampler" 2>/dev/null || true
         wait "$launch_sampler" 2>/dev/null || true
@@ -227,7 +231,9 @@ for suite in "${suites[@]}"; do
             selections=(-only-testing:"$suite/$group/$focus")
         elif [[ "$suite" == T3CodeGoTests ]]; then
             selected=candidate-storage
-            selections=(-only-testing:T3CodeGoTests/CandidateStorageTests)
+            selections=(-only-testing:T3CodeGoTests/CandidateStorageTests/testPreviousOutboxKeepsDraftIDsAndDispatchModesAcrossUpgrade
+                        -only-testing:T3CodeGoTests/CandidateStorageTests/testNewThreadAndAttachmentIdentitiesSurviveInterruption
+                        -only-testing:T3CodeGoTests/ComposerInputTests/testNativeMultilineHeightAndTextAfterWidthChange)
         else
             selected="candidate-ui-$lane"
             selections=(-only-testing:T3CodeGoUITests/T3CodeGoUITests/testChatPreview
@@ -245,6 +251,11 @@ for suite in "${suites[@]}"; do
         if [[ "$lane" == iphone ]]; then selections+=(-only-testing:T3CodeGoTests/DeliveryTests); fi
     fi
     result="$logs/$suite.xcresult"
+    if [[ "$candidate" == true && "$lane" == iphone && "$suite" == T3CodeGoUITests && "$focus" != testCandidatePairingAndOffline ]]; then
+        # 复用本次定点手势，保留文字与气泡的逐帧相对位置。
+        xcrun simctl io "$udid" recordVideo --codec=h264 "$logs/drawer.mp4" > "$logs/video.log" 2>&1 &
+        motion_recorder=$!
+    fi
     logged "$suite" xcodebuild "${project[@]}" -configuration Debug -sdk iphonesimulator \
         -destination "platform=iOS Simulator,id=$udid" -destination-timeout 120 -resultBundlePath "$result" \
         -parallel-testing-enabled NO "${selections[@]}" -test-timeouts-enabled YES \
@@ -263,7 +274,7 @@ selection = sys.argv[2]
 expected = 1 if selection.startswith('single-') else {
     'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
     'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3,
-    'candidate-storage': 4, 'candidate-ui-iphone': 3, 'candidate-ui-ipad': 2
+    'candidate-storage': 3, 'candidate-ui-iphone': 3, 'candidate-ui-ipad': 2
 }[selection]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary

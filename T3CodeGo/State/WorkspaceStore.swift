@@ -27,6 +27,13 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var loadingHistory = false
     @Published private(set) var historyIssue: T3Error?
 
+    @Published private(set) var restored = false
+    @Published private(set) var catalog: ModelCatalog?
+    @Published private(set) var modelIssue: T3Error?
+    @Published private(set) var loadingModels = false
+    @Published private(set) var contextUsage: ContextUsage?
+    private var modelTask: Task<Void, Never>?
+    let delivery: DeliveryStore
     let service: T3Service
     let composer: ComposerStore
     let interactions = InteractionStore()
@@ -50,6 +57,14 @@ final class WorkspaceStore: ObservableObject {
     private var networkWasDown = false
 
     var active: ConnectionProfile? { directory.active }
+    var canCreateThread: Bool {
+        access?.canOperate == true && livePhase == .synchronized && !offline && !changingConnection && !suspended
+    }
+    var parentThread: ThreadListing? {
+        guard let active, let parent = thread?.parentID(in: active.environmentId),
+              let listing = workspace?.snapshot.thread(parent), !listing.isSubagent else { return nil }
+        return listing
+    }
     var canLoadHistory: Bool { livePhase == .synchronized && !offline && !loadingHistory }
     var thread: ThreadListing? {
         guard let workspace, let id = workspace.threadId else { return nil }
@@ -63,15 +78,23 @@ final class WorkspaceStore: ObservableObject {
     init(database: LocalCacheDatabase, service: T3Service = T3Service(), delivery: DeliveryStore = DeliveryStore(),
          directory: URL? = nil) {
         self.service = service
+        self.delivery = delivery
         composer = ComposerStore(storage: delivery)
         connections = ConnectionStorage(vault: vault, database: database, directory: directory)
         cache = ReadingCache(database: database)
     }
 
     #if DEBUG && targetEnvironment(simulator)
-    func showCapture(_ profile: ConnectionProfile?, update: LiveUpdate?) {
+    private var samples: [ThreadID: LiveUpdate] = [:]
+
+    func showCapture(_ profile: ConnectionProfile?, update: LiveUpdate?, models: ModelCatalog? = nil,
+                     alternate: LiveUpdate? = nil) {
+        restored = true
+        catalog = models
         started = true
         guard let profile, let update, let timeline = update.timeline else { return }
+        samples[timeline.threadId] = update
+        if let alternate, let second = alternate.timeline { samples[second.threadId] = alternate }
         directory = ConnectionDirectory(profiles: [profile], selected: profile.id)
         workspace = CachedWorkspace(snapshot: update.shell, projectId: timeline.projectId, threadId: timeline.threadId)
         let isolated = EnvironmentSession(profile: profile, vault: vault, service: service)
@@ -89,6 +112,7 @@ final class WorkspaceStore: ObservableObject {
         }
         monitor.start(queue: DispatchQueue(label: "dev.t3codego.reachability"))
         await restore()
+        restored = true
     }
 
     private func networkChanged(down: Bool) {
@@ -184,23 +208,32 @@ final class WorkspaceStore: ObservableObject {
         load(refreshShell: true, resetHistory: needsNewBoundary)
     }
 
-    func chooseProject(_ id: ProjectID) {
-        guard var selected = workspace, !changingConnection else { return }
-        selected.projectId = id
-        selected.threadId = nil
-        load(refreshShell: false, selection: selected)
-    }
-
     func open(_ listing: ThreadListing) {
         guard var selected = workspace, !changingConnection,
-              selected.snapshot.thread(listing.id)?.projectId == listing.projectId else { return }
+              let current = selected.snapshot.thread(listing.id), !current.isSubagent,
+              current.projectId == listing.projectId else { return }
+        if window?.threadId == listing.id, !needsNewBoundary { return }
         selected.projectId = listing.projectId
         selected.threadId = listing.id
+        #if DEBUG && targetEnvironment(simulator)
+        if session == nil, let update = samples[listing.id] {
+            workspace = selected
+            window = nil
+            receive(update)
+            return
+        }
+        #endif
         load(refreshShell: false, selection: selected, resetHistory: window?.threadId == listing.id && needsNewBoundary)
     }
 
     private func cancelLoad() {
         writeCheckpoint()
+        modelTask?.cancel()
+        modelTask = nil
+        loadingModels = false
+        modelIssue = nil
+        catalog = nil
+        contextUsage = nil
         composer.disconnect(offline: networkWasDown)
         interactions.disconnect()
         generation = UUID()
@@ -330,6 +363,8 @@ final class WorkspaceStore: ObservableObject {
         }
         let disconnected = networkWasDown || update.phase == .reconnecting
         let nextAccess = disconnected ? nil : update.access
+        let usage = disconnected ? nil : update.timeline?.contextUsage(in: update.shell)
+        if usage != contextUsage { contextUsage = usage }
         let phaseChanged = livePhase != update.phase
         if livePhase != update.phase { livePhase = update.phase }
         if access != nextAccess { access = nextAccess }
@@ -476,6 +511,71 @@ final class WorkspaceStore: ObservableObject {
             window = nil
             cachedWindow = false
         default: break
+        }
+    }
+}
+
+extension WorkspaceStore {
+    func loadModels(refresh: Bool = false) {
+        guard let live, livePhase == .synchronized, !loadingModels, refresh || catalog == nil else { return }
+        let request = generation
+        loadingModels = true
+        modelIssue = nil
+        modelTask = Task { [weak self] in
+            defer { if self?.generation == request { self?.loadingModels = false } }
+            do {
+                let models = try await live.models()
+                guard self?.generation == request else { return }
+                self?.catalog = models
+            } catch {
+                guard self?.generation == request else { return }
+                self?.modelIssue = error as? T3Error ?? .network
+            }
+        }
+    }
+
+    func change(_ setting: ThreadSetting, in scope: DeliveryScope) async throws {
+        guard let live, canCreateThread, let window, scope == composer.scope else { throw T3Error.operateDenied }
+        let request = generation
+        try await live.change(setting, scope: scope, windowID: window.windowID)
+        try check(request)
+    }
+
+    func launch(_ command: ThreadLaunch, in scope: DeliveryScope) async throws {
+        guard canCreateThread, let live, scope.connectionId == active?.id else { throw T3Error.operateDenied }
+        let request = generation
+        let result = try await live.launch(command, scope: scope)
+        try check(request)
+        let fresh: ShellSnapshot
+        if let current = workspace?.snapshot, current.snapshotSequence > result.snapshotSequence { fresh = current }
+        else { fresh = result }
+        guard let listing = fresh.thread(command.threadId), !listing.isSubagent, listing.projectId == command.projectId else {
+            throw T3Error.threadUnavailable
+        }
+        let next = CachedWorkspace(snapshot: fresh, projectId: command.projectId, threadId: command.threadId)
+        load(refreshShell: false, selection: next)
+    }
+
+    func upload(_ file: URL, info: AttachmentUpload, in scope: DeliveryScope, question: Bool) async throws -> MessageDispatch.Attachment {
+        guard let live, canCreateThread, active?.id == scope.connectionId,
+              active?.environmentId == scope.environmentId else { throw T3Error.operateDenied }
+        let request = generation
+        let result = try await live.upload(file, info: info, forQuestion: question)
+        try check(request)
+        return result
+    }
+
+    func download(id: String, name: String, mimeType: String?, in scope: DeliveryScope) async throws -> URL {
+        guard let live, livePhase == .synchronized, scope.connectionId == active?.id,
+              scope.environmentId == active?.environmentId else { throw T3Error.network }
+        let request = generation
+        let local = try await live.download(id: id, name: name, mimeType: mimeType)
+        do {
+            try check(request)
+            return local
+        } catch {
+            try? FileManager.default.removeItem(at: local)
+            throw error
         }
     }
 }

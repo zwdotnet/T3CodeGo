@@ -50,9 +50,10 @@ public struct ThreadProjection: Decodable, Sendable {
     let runtimeRequests: [RuntimeRequest]
     let requestForms: [RequestForm]
     let subagents: [SubagentSummary]
+    let providerThreads: [ProviderThread]
 
     private enum CodingKeys: CodingKey {
-        case thread, messages, turnItems, visibleTurnItems, runs, runtimeRequests, subagents
+        case thread, messages, turnItems, visibleTurnItems, runs, runtimeRequests, subagents, providerThreads
     }
 
     public init(from decoder: Decoder) throws {
@@ -70,6 +71,7 @@ public struct ThreadProjection: Decodable, Sendable {
         let local = try fields.decodeIfPresent([RequestForm.Candidate].self, forKey: .turnItems) ?? []
         requestForms = local.compactMap(\.form).filter { $0.threadId == threadID }
         subagents = try fields.decodeIfPresent([SubagentSummary].self, forKey: .subagents) ?? []
+        providerThreads = try fields.decodeIfPresent([ProviderThread].self, forKey: .providerThreads) ?? []
 
         // 继承条目允许来自另一个线程。本地条目的来源和内容必须属于当前线程。
         var seen: [ThreadID: Set<TurnItemID>] = [:]
@@ -81,6 +83,24 @@ public struct ThreadProjection: Decodable, Sendable {
                                                        debugDescription: "可见条目的来源冲突或 ID 重复")
             }
         }
+    }
+}
+
+struct ProviderThread: Decodable, Sendable {
+    let id: String
+    let appThreadId: ThreadID?
+    let contextUsage: ContextUsage?
+}
+
+public struct ContextUsage: Decodable, Equatable, Sendable {
+    public let usedTokens: UInt64
+    public let maxTokens: UInt64?
+    public let totalProcessedTokens: UInt64?
+    public let toolUses: UInt64?
+
+    public var percent: Int? {
+        guard let maxTokens, maxTokens > 0, usedTokens <= maxTokens else { return nil }
+        return Int((Double(usedTokens) * 100 / Double(maxTokens)).rounded())
     }
 }
 
@@ -144,11 +164,12 @@ public struct TurnItem: Decodable, Sendable {
     let requestForm: RequestForm?
     let subagentId: String?
     let inputIntent: String?
+    let attachments: [QueuedAttachment]?
 
     private enum CodingKeys: CodingKey {
         case id, threadId, type, messageId, text, title, status, streaming, exitCode
         case message, markdown, input, description, fileName, prompt, summary, toolName, pattern
-        case ordinal, runId, requestId, subagentId, inputIntent, progress, result, questions, steps
+        case ordinal, runId, requestId, subagentId, inputIntent, progress, result, questions, steps, attachments
     }
 
     public init(from decoder: Decoder) throws {
@@ -162,6 +183,7 @@ public struct TurnItem: Decodable, Sendable {
         requestForm = try RequestForm.Candidate(from: decoder).form
         subagentId = try fields.decodeIfPresent(String.self, forKey: .subagentId)
         inputIntent = try fields.decodeIfPresent(String.self, forKey: .inputIntent)
+        attachments = type == "user_message" ? try fields.decodeIfPresent([QueuedAttachment].self, forKey: .attachments) : nil
         title = try fields.decodeIfPresent(String.self, forKey: .title)
         status = try fields.decodeIfPresent(String.self, forKey: .status)
         streaming = try fields.decodeIfPresent(Bool.self, forKey: .streaming) ?? false

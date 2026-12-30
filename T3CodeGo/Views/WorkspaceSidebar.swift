@@ -2,192 +2,356 @@ import AgentAppCore
 import SwiftUI
 import T3ClientCore
 
+/// 抽屉与双栏共用。用户收起最后一个文件夹后，下一次 shell 更新也要保持全部收起。
+@MainActor
+final class SidebarState: ObservableObject {
+    struct Expansion {
+        var folders = Set<ProjectID>()
+        var showingAll = Set<ProjectID>()
+        var lastThread: ThreadID?
+    }
+
+    @Published var expansion: [UUID: Expansion] = [:]
+    @Published var archived = false
+    @Published var searching = false
+    @Published var query = ""
+
+    func reveal(_ workspace: CachedWorkspace, connection: UUID, initial: Bool) {
+        let restored = expansion[connection] != nil && expansion[connection]?.lastThread == workspace.threadId
+        guard let project = workspace.projectId else { return }
+        if let id = workspace.threadId, let thread = workspace.snapshot.thread(id), !thread.isSubagent {
+            archived = workspace.snapshot.archivedThreads.contains { $0.id == id }
+            if restored { return }
+            expansion[connection, default: Expansion()].lastThread = id
+            let rows = workspace.snapshot.listedThreads(archived: archived).filter { $0.projectId == project }
+            if let index = rows.firstIndex(where: { $0.id == id }), index >= 5 {
+                expansion[connection, default: Expansion()].showingAll.insert(project)
+            }
+        }
+        if !initial || !restored { expansion[connection, default: Expansion()].folders.insert(project) }
+    }
+
+    func clearSearch() {
+        searching = false
+        query = ""
+    }
+}
+
 @MainActor
 struct WorkspaceSidebar: View {
     @ObservedObject var store: WorkspaceStore
+    @ObservedObject var state: SidebarState
     let theme: AppTheme
     let add: () -> Void
     let pairAgain: () -> Void
     let remove: () -> Void
     let open: (ThreadListing) -> Void
+    let create: (ProjectID) -> Void
+    let settings: () -> Void
+    let toggleTheme: () -> Void
+    let previewEnabled: Bool
+    let preview: (PreviewConversation) -> Void
+
+    private var query: String { state.query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let active = store.active {
-                HStack(alignment: .center) {
-                    Menu {
-                        ForEach(store.directory.profiles) { host in
-                            Button {
-                                Task { await store.select(host.id) }
-                            } label: {
-                                Label(host.label + " · " + host.baseURL.absoluteString,
-                                      systemImage: host.id == active.id ? "checkmark" : "desktopcomputer")
-                            }
-                        }
-                        Divider()
-                        Button(action: add) { Label("添加电脑", systemImage: "plus") }
-                        Button(action: pairAgain) { Label("重新配对", systemImage: "qrcode") }
-                        Button(role: .destructive, action: remove) { Label("移除这台电脑", systemImage: "trash") }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(active.label).font(.headline).lineLimit(1)
-                                Image(systemName: "chevron.down").font(.caption)
-                            }
-                            Text(active.baseURL.absoluteString).font(.caption).lineLimit(1).truncationMode(.middle)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    }
-                    .accessibilityIdentifier("connections.menu")
-                    Button(action: store.refresh) {
-                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
-                    }
-                    .disabled(store.loading)
-                    .accessibilityLabel("刷新项目")
-                }
-                .padding(.horizontal, 10)
-                Text(connectionDescription)
-                    .font(.caption)
-                    .foregroundColor(theme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .accessibilityIdentifier("connections.access")
-                Divider()
-                if let workspace = store.workspace {
-                    if workspace.snapshot.projects.isEmpty {
-                        Text("这台电脑还没有项目").font(.subheadline).foregroundColor(theme.textSecondary)
-                    }
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(workspace.snapshot.projects) { project in
-                            let selected = project.id == workspace.projectId
-                            Button { store.chooseProject(project.id) } label: {
-                                projectLabel(project, selected: selected)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("project." + project.id.rawValue)
-                            if selected {
-                                ProjectThreads(snapshot: workspace.snapshot, project: project.id,
-                                               selected: workspace.threadId, theme: theme, open: open)
-                                    .id(project.id)
-                            }
-                        }
-                    }
-                } else if store.loading {
-                    ProgressView("读取项目…").padding(.horizontal, 10)
-                }
-                if let issue = store.issue {
-                    Text(issue.localizedDescription).font(.footnote).foregroundColor(.red).padding(.horizontal, 10)
-                }
+        VStack(spacing: 0) {
+            navigation
+            if state.searching { searchField }
+            if let host = store.active {
+                connection(host)
             } else {
-                Button(action: add) { Label("添加电脑", systemImage: "plus.circle").frame(minHeight: 44) }
-                    .padding(.horizontal, 12).accessibilityIdentifier("sidebar.pair")
-            }
-            if !store.directory.retired.isEmpty {
-                Button("有旧授权待清理，点此重试") { Task { await store.restore() } }
-                    .font(.footnote).foregroundColor(.orange)
-            }
-        }
-        .disabled(store.changingConnection)
-    }
-
-    private var connectionDescription: String {
-        if store.livePhase == .reconnecting { return "连接中断 · 正在重连" }
-        if store.offline { return "离线 · 仅显示本机缓存" }
-        guard let access = store.access else { return store.loading ? "正在连接…" : "未验证会话" }
-        let authorization = (access.canOperate ? "已授予读取和操作" : "只读授权") + " · " + access.kind.rawValue
-        switch store.livePhase {
-        case .synchronized: return authorization + " · 已同步"
-        case .connecting: return authorization + " · 同步中"
-        default: return authorization
-        }
-    }
-
-    private func projectLabel(_ project: ProjectSummary, selected: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: project.archivedAt != nil ? "archivebox" : (selected ? "folder.fill" : "folder"))
-                .foregroundColor(selected ? theme.accent : theme.textSecondary)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(project.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(project.workspaceRoot).font(.caption2).foregroundColor(theme.textSecondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: selected ? "chevron.down" : "chevron.right").font(.caption2)
-        }
-        .padding(10).contentShape(Rectangle())
-    }
-}
-
-private struct ProjectThreads: View {
-    let active: [ThreadListing]
-    let archived: [ThreadListing]
-    let selected: ThreadID?
-    let theme: AppTheme
-    let open: (ThreadListing) -> Void
-    private let duplicateTitles: Set<String>
-    @State private var showArchive: Bool
-
-    init(snapshot: ShellSnapshot, project: ProjectID, selected: ThreadID?, theme: AppTheme,
-         open: @escaping (ThreadListing) -> Void) {
-        let active = snapshot.threads.filter { $0.projectId == project }
-        let archived = snapshot.archivedThreads.filter { $0.projectId == project }
-        self.active = active
-        self.archived = archived
-        self.selected = selected
-        self.theme = theme
-        self.open = open
-        duplicateTitles = Set(Dictionary(grouping: active + archived, by: \.title).compactMap { key, group in
-            group.count > 1 ? key : nil
-        })
-        _showArchive = State(initialValue: archived.contains { $0.id == selected })
-    }
-
-    var body: some View {
-        LazyVStack(alignment: .leading, spacing: 3) {
-            if active.isEmpty && archived.isEmpty {
-                Text("暂无会话").font(.footnote).foregroundColor(theme.textSecondary).padding(10)
-            }
-            ForEach(active) { row($0) }
-            if !archived.isEmpty {
-                Button { showArchive.toggle() } label: {
-                    Label("已归档（\(archived.count)）", systemImage: showArchive ? "chevron.down" : "chevron.right")
-                        .font(.footnote).frame(minHeight: 44)
+                Button(action: add) {
+                    Label("添加电脑", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                 }
-                .padding(.horizontal, 10)
-                .accessibilityIdentifier("project.archive")
-                if showArchive { ForEach(archived) { row($0) } }
+                .padding(.horizontal, 16).accessibilityIdentifier("sidebar.pair")
             }
-        }
-        .padding(.leading, 16)
-        .onChange(of: archived.contains { $0.id == selected }) { isArchived in
-            if isArchived { showArchive = true }
-        }
-    }
-
-    private func row(_ thread: ThreadListing) -> some View {
-        Button { open(thread) } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    if thread.pendingRuntimeRequest != nil || thread.status == "waiting" {
-                        Image(systemName: "questionmark.circle").foregroundColor(.orange).accessibilityLabel("等待输入")
-                    } else if thread.status == "queued" {
-                        Image(systemName: "clock").foregroundColor(theme.textSecondary).accessibilityLabel("排队中")
-                    } else if ["preparing", "starting", "running"].contains(thread.status) {
-                        Image(systemName: "circle.fill").font(.system(size: 8)).foregroundColor(.green).accessibilityLabel("运行中")
+            Divider()
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    if let host = store.active, let workspace = store.workspace {
+                        projects(workspace, connection: host.id)
+                    } else if store.loading {
+                        ProgressView("读取项目…").padding(12)
                     }
-                    Text(thread.title.isEmpty ? "未命名线程" : thread.title).lineLimit(2)
+                    if let issue = store.issue {
+                        Text(issue.localizedDescription).font(.footnote).foregroundColor(theme.dangerRed).padding(10)
+                    }
+                    if !store.directory.retired.isEmpty {
+                        Button("有旧授权待清理，点此重试") { Task { await store.restore() } }
+                            .font(.footnote).foregroundColor(theme.warningAmber).padding(10)
+                    }
+                    if previewEnabled {
+                        ForEach(PreviewConversation.allCases, id: \.self) { conversation in
+                            Button { preview(conversation) } label: {
+                                Label(conversation == .standard ? "聊天预览" : "长对话预览", systemImage: "bubble.left")
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                            .accessibilityIdentifier("sidebar.\(conversation.rawValue)")
+                        }
+                    }
                 }
-                if duplicateTitles.contains(thread.title) {
-                    Text(thread.id.rawValue).font(.caption2).lineLimit(1).truncationMode(.middle)
-                        .foregroundColor(theme.textSecondary)
-                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
             }
-            .font(.subheadline)
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(thread.id == selected ? theme.selectedRow : Color.clear)
-            .cornerRadius(10).contentShape(Rectangle())
+            Divider()
+            footer
         }
         .buttonStyle(.plain)
+        .foregroundColor(theme.textPrimary)
+        .background(theme.sidebarBackground.ignoresSafeArea())
+        .disabled(store.changingConnection)
+        .onAppear { reveal(initial: true) }
+        .onChange(of: store.workspace?.projectId) { _ in reveal(initial: true) }
+        .onChange(of: store.workspace?.threadId) { id in
+            if id != nil { reveal(initial: false) }
+        }
+        .onChange(of: store.active?.id) { _ in
+            state.clearSearch()
+            state.archived = false
+            let valid = Set(store.directory.profiles.map(\.id))
+            state.expansion = state.expansion.filter { valid.contains($0.key) }
+        }
+    }
+
+    private func reveal(initial: Bool) {
+        guard let host = store.active, let workspace = store.workspace else { return }
+        state.reveal(workspace, connection: host.id, initial: initial)
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 0) {
+            tab("工作区", archive: false)
+            Divider().frame(height: 15).padding(.horizontal, 12)
+            tab("已归档", archive: true)
+            Spacer(minLength: 2)
+            Button {
+                if state.searching { state.clearSearch() } else { state.searching = true }
+            } label: {
+                Image(systemName: state.searching ? "xmark" : "magnifyingglass").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("搜索会话").accessibilityIdentifier("sidebar.search")
+            Button(action: store.refresh) {
+                if store.loading { ProgressView().frame(width: 44, height: 44) }
+                else { Image(systemName: "arrow.triangle.2.circlepath").frame(width: 44, height: 44) }
+            }
+            .disabled(store.active == nil || store.loading)
+            .accessibilityLabel("刷新项目").accessibilityIdentifier("workspace.refresh")
+        }
+        .foregroundColor(theme.textSecondary)
+        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 4)
+    }
+
+    private func tab(_ title: String, archive: Bool) -> some View {
+        let selected = archive == state.archived
+        return Button(title) { state.archived = archive }
+            .font(.system(size: 15, weight: selected ? .semibold : .regular))
+            .foregroundColor(selected ? theme.accent : theme.textSecondary)
+            .frame(minHeight: 44).accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier(archive ? "sidebar.archive" : "sidebar.active")
+    }
+
+    private var searchField: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundColor(theme.textTertiary)
+            TextField("搜索项目或会话", text: $state.query)
+                .textInputAutocapitalization(.never).disableAutocorrection(true)
+                .accessibilityIdentifier("sidebar.query")
+        }
+        .font(.subheadline).padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(theme.surfaceElevated))
+        .padding(.horizontal, 14).padding(.bottom, 6)
+    }
+
+    private func connection(_ host: ConnectionProfile) -> some View {
+        Menu {
+            ForEach(store.directory.profiles) { item in
+                Button { Task { await store.select(item.id) } } label: {
+                    Label(item.label + " · " + item.baseURL.absoluteString,
+                          systemImage: item.id == host.id ? "checkmark" : "desktopcomputer")
+                }
+            }
+            Divider()
+            Button(action: add) { Label("添加电脑", systemImage: "plus") }
+            Button(action: pairAgain) { Label("重新配对", systemImage: "qrcode") }
+            Button(role: .destructive, action: remove) { Label("移除这台电脑", systemImage: "trash") }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "server.rack")
+                Text(host.label).font(.headline).lineLimit(1)
+                Spacer(minLength: 4)
+                Circle().fill(store.livePhase == .synchronized && !store.offline ? theme.onlineGreen : theme.warningAmber)
+                    .frame(width: 7, height: 7)
+                Text(connectionStatus).font(.caption).foregroundColor(theme.textSecondary).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2).foregroundColor(theme.textSecondary)
+            }
+            .frame(minHeight: 50).contentShape(Rectangle())
+        }
+        .padding(.horizontal, 17).accessibilityIdentifier("connections.menu")
+    }
+
+    private var connectionStatus: String {
+        if store.offline { return "离线" }
+        if store.livePhase == .reconnecting { return "重连中" }
+        if let access = store.access, !access.canOperate { return "只读" }
+        if store.livePhase == .synchronized { return "已同步" }
+        return store.issue == nil ? "连接中" : "连接异常"
+    }
+
+    @ViewBuilder
+    private func projects(_ workspace: CachedWorkspace, connection: UUID) -> some View {
+        let snapshot = workspace.snapshot
+        let rows = Dictionary(grouping: snapshot.listedThreads(archived: state.archived), by: \.projectId)
+        let duplicates = Dictionary(grouping: snapshot.projects, by: \.title)
+        let visible = snapshot.projects.filter { project in
+            let items = rows[project.id] ?? []
+            if state.archived && items.isEmpty && project.archivedAt == nil { return false }
+            if !state.archived && project.archivedAt != nil && items.isEmpty { return false }
+            return matches(project) || items.contains { $0.title.localizedCaseInsensitiveContains(query) }
+        }
+        if visible.isEmpty {
+            Text(!query.isEmpty ? "没有匹配的会话" : (state.archived ? "暂无归档" : "这台电脑还没有项目"))
+                .font(.subheadline).foregroundColor(theme.textSecondary).padding(12)
+        }
+        ForEach(visible) { project in
+            let items = rows[project.id] ?? []
+            let matching = matches(project) ? items : items.filter { $0.title.localizedCaseInsensitiveContains(query) }
+            projectSection(project, rows: matching, connection: connection,
+                           duplicate: (duplicates[project.title]?.count ?? 0) > 1)
+        }
+    }
+
+    private func matches(_ project: ProjectSummary) -> Bool {
+        query.isEmpty || project.title.localizedCaseInsensitiveContains(query) ||
+            project.workspaceRoot.localizedCaseInsensitiveContains(query)
+    }
+
+    @ViewBuilder
+    private func projectSection(_ project: ProjectSummary, rows: [ThreadListing], connection: UUID,
+                                duplicate: Bool) -> some View {
+        let expansion = state.expansion[connection] ?? SidebarState.Expansion()
+        let expanded = !query.isEmpty || expansion.folders.contains(project.id)
+        let all = !query.isEmpty || expansion.showingAll.contains(project.id)
+        HStack(spacing: 6) {
+            Button {
+                Haptic.selection()
+                withAnimation(expanded ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                    if expanded { _ = state.expansion[connection, default: .init()].folders.remove(project.id) }
+                    else { _ = state.expansion[connection, default: .init()].folders.insert(project.id) }
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: expanded ? "folder.fill" : "folder").foregroundColor(theme.textSecondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(project.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                        if duplicate {
+                            Text(project.workspaceRoot).lineLimit(1).truncationMode(.middle)
+                                .font(.caption2).foregroundColor(theme.textSecondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .disabled(!query.isEmpty)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityIdentifier("project." + project.id.rawValue)
+            if !state.archived, project.archivedAt == nil, store.canCreateThread {
+                Button { create(project.id) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus.circle")
+                        if expanded { Text("对话").font(.caption) }
+                    }
+                    .foregroundColor(theme.textSecondary).frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                }
+                .accessibilityLabel("新建对话").accessibilityIdentifier("project.new." + project.id.rawValue)
+            }
+        }
+        .padding(.horizontal, 8)
+        if expanded {
+            let titles = Dictionary(grouping: rows, by: \.title)
+            ForEach(Array(rows.prefix(all ? rows.count : 5))) { thread in
+                row(thread, duplicate: (titles[thread.title]?.count ?? 0) > 1)
+            }
+            if rows.count > 5 && query.isEmpty {
+                Button {
+                    withAnimation(all ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                        if all { _ = state.expansion[connection, default: .init()].showingAll.remove(project.id) }
+                        else { _ = state.expansion[connection, default: .init()].showingAll.insert(project.id) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(all ? "收起" : "展开其余 \(rows.count - 5) 条")
+                        Image(systemName: all ? "chevron.up" : "chevron.down")
+                    }
+                    .font(.caption).foregroundColor(theme.textTertiary).frame(maxWidth: .infinity, minHeight: 36)
+                }
+            }
+        }
+    }
+
+    private func row(_ thread: ThreadListing, duplicate: Bool) -> some View {
+        let selected = thread.id == store.thread?.id
+        return Button { open(thread) } label: {
+            HStack(spacing: 8) {
+                status(thread).frame(width: 14)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(thread.title.isEmpty ? "未命名会话" : thread.title).lineLimit(1)
+                        .font(.system(size: 14, weight: selected ? .medium : .regular))
+                    if duplicate {
+                        Text(thread.id.rawValue).lineLimit(1).truncationMode(.middle).font(.caption2)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let date = Self.fractional.date(from: thread.updatedAt) ?? Self.seconds.date(from: thread.updatedAt) {
+                    Text(date, style: .relative).lineLimit(1).font(.caption2).foregroundColor(theme.textTertiary)
+                        .frame(maxWidth: 68, alignment: .trailing)
+                }
+            }
+            .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .foregroundColor(selected ? theme.textPrimary : theme.textSecondary)
+            .background(RoundedRectangle(cornerRadius: 10).fill(selected ? theme.selectedRow : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("thread." + thread.id.rawValue)
+    }
+
+    private static let seconds = ISO8601DateFormatter()
+    private static let fractional: ISO8601DateFormatter = {
+        let date = ISO8601DateFormatter()
+        date.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return date
+    }()
+
+    @ViewBuilder
+    private func status(_ thread: ThreadListing) -> some View {
+        if thread.pendingRuntimeRequest != nil || thread.status == "waiting" {
+            Image(systemName: "questionmark.circle").foregroundColor(theme.warningAmber).accessibilityLabel("等待输入")
+        } else if thread.status == "queued" {
+            Image(systemName: "clock").foregroundColor(theme.textSecondary).accessibilityLabel("排队中")
+        } else if ["preparing", "starting", "running"].contains(thread.status) {
+            ProgressView().scaleEffect(0.62).frame(width: 14, height: 14).accessibilityLabel("运行中")
+        } else { Color.clear.frame(width: 14, height: 14) }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            AppMark(size: 28)
+            Text("T3CodeGo").font(.headline)
+            Spacer()
+            Button(action: toggleTheme) {
+                Image(systemName: theme.isDark ? "moon.fill" : "sun.max.fill").frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.surfaceElevated))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("切换主题").accessibilityIdentifier("sidebar.theme")
+            Button(action: settings) {
+                Image(systemName: "gearshape").frame(width: 36, height: 36)
+                    .background(Circle().fill(theme.surfaceElevated))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("设置").accessibilityIdentifier("sidebar.settings")
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
     }
 }

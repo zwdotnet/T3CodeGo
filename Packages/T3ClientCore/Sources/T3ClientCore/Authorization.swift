@@ -37,6 +37,7 @@ public struct PairingPreview: Sendable {
 public struct SessionAccess: Equatable, Sendable {
     public let canOperate: Bool
     public let kind: TokenKind
+    public internal(set) var uploads = UploadLimits()
 }
 
 /// 宿主提供按连接隔离的 Keychain 实现。写入失败时原条目必须仍然可读。
@@ -48,7 +49,11 @@ public protocol CredentialVault: Sendable {
 
 struct EnvironmentDescriptor: Decodable {
     struct Capabilities: Decodable {
+        struct Files: Decodable { let maxUploadBytes: UInt64 }
         let accessTokenRenewal: Bool?
+        let attachmentUploads: Bool?
+        let fileAttachments: Files?
+        let questionAttachments: Bool?
     }
     let environmentId: String
     let serverVersion: String

@@ -76,21 +76,26 @@ public actor EnvironmentSession {
         let renewable = host.capabilities.accessTokenRenewal == true && saved.kind == .dpop
         if renewable && (service.now() >= saved.renewalDate || renewal != nil) {
             let fresh = try await renew(saved)
-            return try await load(endpoint, using: fresh)
+            return try await load(endpoint, using: fresh, host: host)
         }
         guard service.now() < saved.expiresAt else { throw T3Error.sessionExpired }
         do {
-            return try await load(endpoint, using: saved)
+            return try await load(endpoint, using: saved, host: host)
         } catch T3Error.sessionExpired where renewable {
             let fresh = try await renew(saved)
-            return try await load(endpoint, using: fresh)
+            return try await load(endpoint, using: fresh, host: host)
         }
     }
 
-    private func load<T: Decodable>(_ endpoint: Endpoint, using active: SessionGrant) async throws -> (T, SessionAccess) {
+    private func load<T: Decodable>(_ endpoint: Endpoint, using active: SessionGrant,
+                                    host: EnvironmentDescriptor) async throws -> (T, SessionAccess) {
         try checkActive()
         let state: SessionState = try await service.http.request(.session, on: profile.baseURL, using: active)
-        let access = try state.access(for: active)
+        var access = try state.access(for: active)
+        if access.canOperate, host.capabilities.attachmentUploads == true {
+            access.uploads = UploadLimits(images: true, files: host.capabilities.fileAttachments?.maxUploadBytes,
+                                         questions: host.capabilities.questionAttachments == true)
+        }
         try checkActive()
         let value: T = try await service.http.request(endpoint, on: profile.baseURL, using: active)
         try checkActive()

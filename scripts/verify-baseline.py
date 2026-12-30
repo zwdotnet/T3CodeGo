@@ -92,7 +92,8 @@ def check_resources():
         "MinimumOSVersion": "$(IPHONEOS_DEPLOYMENT_TARGET)",
     }.items():
         require(info.get(key) == value, f"Info.plist 取值异常 {key}")
-    for key in ["NSCameraUsageDescription", "NSLocalNetworkUsageDescription"]:
+    for key in ["NSCameraUsageDescription", "NSLocalNetworkUsageDescription",
+                "NSMicrophoneUsageDescription", "NSSpeechRecognitionUsageDescription"]:
         require("T3CodeGo" in info[key], f"缺少宿主用途说明 {key}")
     require(not info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads"), "存在全局 ATS 例外")
     directory = ROOT / "T3CodeGo/Resources/Assets.xcassets/AppIcon.appiconset"

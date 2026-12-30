@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 import T3ClientCore
 
@@ -28,7 +29,7 @@ struct InteractionBar: View {
                     .accessibilityIdentifier("interactions.missing")
             }
         }
-        .font(.subheadline.weight(.medium))
+        .font(.footnote.weight(.medium))
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -38,6 +39,7 @@ struct InteractionBar: View {
 struct InteractionPanel: View {
     @ObservedObject var store: InteractionStore
     let showsQueue: Bool
+    let workspace: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var cancelling: QueuedMessage?
 
@@ -87,6 +89,7 @@ struct InteractionPanel: View {
             Section(header: Text(position(item))) {
                 if let text = item.text {
                     Text(verbatim: text).textSelection(.enabled)
+                        .foregroundColor(store.local.edits[item.id] == nil ? .primary : .secondary)
                     if !item.attachments.isEmpty {
                         Label(item.attachments.map(\.name).joined(separator: "、"), systemImage: "paperclip")
                             .font(.footnote).foregroundColor(.secondary)
@@ -105,14 +108,14 @@ struct InteractionPanel: View {
                         }
                         .buttonStyle(.borderless).disabled(!store.canAct(.queue(item.id)))
                     }
-                    progress(.queue(item.id))
+                    InteractionProgress(store: store, id: .queue(item.id))
                 } else { Text("正在核对排队消息…").foregroundColor(.secondary) }
             }
         }
         ForEach(store.detachedEdits, id: \.original.id) { edit in
             Section(header: Text("本机保留的编辑")) {
                 Text(verbatim: edit.text).textSelection(.enabled)
-                progress(.queue(edit.original.id))
+                InteractionProgress(store: store, id: .queue(edit.original.id))
                 Button("丢弃编辑", role: .destructive) { store.discardEdit(edit.original.id) }
                     .disabled(store.local.attempts[.queue(edit.original.id)] != nil)
             }
@@ -133,9 +136,11 @@ struct InteractionPanel: View {
                 .font(.footnote).foregroundColor(.orange)
             Text(verbatim: edit.text).textSelection(.enabled)
         } else {
+            Text("修改后的消息").font(.footnote.weight(.medium))
             TextEditor(text: Binding(get: { store.local.edits[item.id]?.text ?? "" },
                                      set: { store.edit($0, for: item.id) }))
                 .frame(height: 108).disabled(!enabled)
+                .padding(8).overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor.opacity(0.4)))
                 .accessibilityLabel("排队消息内容").accessibilityIdentifier("queue.input.\(item.id.rawValue)")
         }
         HStack {
@@ -160,14 +165,20 @@ struct InteractionPanel: View {
         }
         ForEach(store.requests) { request in
             Section(header: Text(request.isQuestion ? "提问" : "审批")) {
-                RequestContent(store: store, request: request)
-                progress(.request(request.id))
+                RequestContent(store: store, request: request, workspace: workspace)
+                InteractionProgress(store: store, id: .request(request.id))
             }
         }
     }
 
-    @ViewBuilder
-    private func progress(_ id: InteractionID) -> some View {
+}
+
+@MainActor
+struct InteractionProgress: View {
+    @ObservedObject var store: InteractionStore
+    let id: InteractionID
+
+    var body: some View {
         if let attempt = store.local.attempts[id] {
             HStack {
                 switch attempt.phase {
@@ -190,5 +201,70 @@ struct InteractionPanel: View {
             }
             .font(.subheadline)
         }
+    }
+}
+
+@MainActor
+struct InlineRequest: View {
+    @ObservedObject var store: InteractionStore
+    let workspace: WorkspaceStore
+    let id: String
+    let theme: AppTheme
+
+    var body: some View {
+        if let request = store.requests.first(where: { $0.id == id }) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(request.isQuestion ? "需要你补充信息" : "等待审批", systemImage: request.isQuestion ? "questionmark.bubble" : "shield")
+                    .font(.subheadline.weight(.semibold)).foregroundColor(theme.accent)
+                RequestContent(store: store, request: request, workspace: workspace)
+                InteractionProgress(store: store, id: .request(id))
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 18).fill(theme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(theme.border))
+        }
+    }
+}
+
+@MainActor
+struct InlineQueue: View {
+    @ObservedObject var store: InteractionStore
+    let item: QueuedMessage
+    let open: () -> Void
+    let theme: AppTheme
+    @State private var confirming = false
+
+    var body: some View {
+        let pending = InteractionID.queue(item.id)
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "clock").foregroundColor(theme.warningAmber)
+                Text(item.held ? "排队已暂停" : item.position.map { "排队中 · 第 \($0) 位" } ?? "排队中")
+            }.foregroundColor(theme.textSecondary)
+            if store.local.attempts[pending] != nil {
+                InteractionProgress(store: store, id: pending)
+            } else if store.canOperate {
+                HStack(spacing: 10) {
+                    if item.canEdit {
+                        Button {
+                            if store.local.edits[item.id] == nil { store.beginEditing(item) }
+                            open()
+                        } label: { Label("编辑", systemImage: "pencil") }
+                        .accessibilityIdentifier("inline.edit." + item.id.rawValue)
+                    }
+                    Button("撤回") { confirming = true }.tint(theme.textSecondary)
+                        .accessibilityIdentifier("inline.cancel." + item.id.rawValue)
+                }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                .disabled(!store.canAct(pending))
+            }
+        }
+        .font(.footnote).frame(maxWidth: .infinity, alignment: .trailing)
+        .alert("撤回这条排队消息？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("撤回", role: .destructive) {
+                if let scope = store.scope, let command = item.cancel() { store.submit(command, in: scope) }
+            }
+        } message: { Text(verbatim: String((item.text ?? "").prefix(100))) }
     }
 }

@@ -15,6 +15,12 @@ public struct ThreadTimeline: Sendable {
     public let projectId: ProjectID
     public private(set) var rows: [ReadingItem]
     public private(set) var sequence: UInt64
+    private var usageByProviderThread: [String: ContextUsage] = [:]
+
+    public func contextUsage(in shell: ShellSnapshot) -> ContextUsage? {
+        guard let id = shell.thread(threadId)?.activeProviderThreadId else { return nil }
+        return usageByProviderThread[id]
+    }
     public private(set) var synchronized = false
     public private(set) var historyBlocked = false
     /// 只取本线程的权威用户消息。恢复的缓存前缀与继承行都不能用来确认发件箱。
@@ -91,6 +97,9 @@ public struct ThreadTimeline: Sendable {
         runs = Dictionary(projection.runs.map { ($0.id.rawValue, $0) }, uniquingKeysWith: { _, last in last })
         requests = Dictionary(projection.runtimeRequests.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         subagents = Dictionary(projection.subagents.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for provider in projection.providerThreads where provider.appThreadId == projection.thread.id {
+            usageByProviderThread[provider.id] = provider.contextUsage
+        }
         rows = projection.readingItems
         boundaries = HistoryBoundaries(rows: rows, cursor: snapshot.historyCursor, hasMore: snapshot.hasMoreHistory)
         for form in projection.requestForms where requests[form.requestId]?.finished != true { forms[form.id] = form }
@@ -166,6 +175,8 @@ public struct ThreadTimeline: Sendable {
     private mutating func merge(_ mutation: ThreadChange.Mutation, at incoming: UInt64) throws {
         switch mutation {
         case .skipped: break
+        case .providerThread(let value):
+            usageByProviderThread[value.id] = value.appThreadId == threadId ? value.contextUsage : nil
         case .message(let value):
             guard value.threadId == threadId else { throw T3Error.threadMismatch }
             if value.role == .user {
@@ -346,6 +357,7 @@ extension ThreadTimeline {
                     confirmedUserMessageIDs.insert(messageId)
                     for index in rows.indices where rows[index].local == true && rows[index].messageId == messageId {
                         rows[index].text = message.text
+                        rows[index].attachments = message.attachments
                     }
                 }
             }

@@ -6,6 +6,15 @@ import T3ClientCore
 struct MessageDraft: Equatable, Sendable {
     let version: Int64
     let text: String
+    let attachments: [MessageDispatch.Attachment]
+    var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
+
+    init(version: Int64, text: String, attachments: [MessageDispatch.Attachment] = []) {
+        self.version = version
+        self.text = text
+        self.attachments = attachments
+    }
+
     static let empty = MessageDraft(version: 0, text: "")
 }
 
@@ -13,6 +22,7 @@ struct LocalDelivery: Identifiable, Sendable {
     let id: DeliveryScope
     let draft: MessageDraft
     let pending: [MessageDispatch]
+    let launch: ThreadLaunch?
 }
 
 /// 可重建的阅读缓存和用户创建的数据分库。所有读写都在同一 actor 内同步完成。
@@ -50,7 +60,12 @@ actor DeliveryStore {
             guard version >= 0, version < Int64.max, let text = String(data: bytes, encoding: .utf8) else {
                 throw T3Error.storage
             }
-            draft = MessageDraft(version: version, text: text)
+            var attachments: [MessageDispatch.Attachment] = []
+            try db.query("SELECT refs FROM draft_files WHERE scope = ? AND version = ?",
+                         [.blob(identity), .integer(version)]) { files in
+                attachments = try JSONDecoder().decode([MessageDispatch.Attachment].self, from: db.data(files, 0))
+            }
+            draft = MessageDraft(version: version, text: text, attachments: attachments)
         }
         var pending: [MessageDispatch] = []
         try db.query("SELECT message, payload FROM outbox WHERE scope = ? ORDER BY version", [.blob(identity)]) { row in
@@ -60,14 +75,22 @@ actor DeliveryStore {
             }
             pending.append(command)
         }
-        return LocalDelivery(id: scope, draft: draft, pending: pending)
+        var launch: ThreadLaunch?
+        try db.query("SELECT payload FROM launches WHERE scope = ? AND length(payload) > 0", [.blob(identity)]) { row in
+            launch = try JSONDecoder().decode(ThreadLaunch.self, from: db.data(row, 0))
+            guard launch?.threadId == scope.threadId else { throw T3Error.storage }
+        }
+        return LocalDelivery(id: scope, draft: draft, pending: pending, launch: launch)
     }
 
     /// 移除电脑或重新配对后，旧数据仍可在本机查阅。发送入口始终使用当前授权的精确键。
     func allLocalRecords() throws -> [LocalDelivery] {
         let db = try database()
         var scopes: [DeliveryScope] = []
-        try db.query("SELECT scope FROM drafts WHERE length(text) > 0 UNION SELECT scope FROM outbox") { row in
+        try db.query("""
+            SELECT scope FROM drafts WHERE length(text) > 0 UNION SELECT scope FROM outbox
+            UNION SELECT scope FROM draft_files UNION SELECT scope FROM launches WHERE length(payload) > 0
+            """) { row in
             scopes.append(try JSONDecoder().decode(DeliveryScope.self, from: db.data(row, 0)))
         }
         return try scopes.map(load)
@@ -76,24 +99,39 @@ actor DeliveryStore {
     func save(_ draft: MessageDraft, in scope: DeliveryScope) throws {
         guard draft.version > 0, draft.version < Int64.max else { throw T3Error.storage }
         let db = try database()
+        let identity = try key(scope)
+        try db.transaction { try write(draft, key: identity, db: db) }
+    }
+
+    private func write(_ draft: MessageDraft, key identity: Data, db: LocalSQLite) throws {
         try db.query("""
             INSERT INTO drafts(scope, version, text) VALUES (?, ?, ?)
             ON CONFLICT(scope) DO UPDATE SET version = excluded.version, text = excluded.text
             WHERE excluded.version > drafts.version
-            """, [.blob(try key(scope)), .integer(draft.version), .blob(Data(draft.text.utf8))])
+            """, [.blob(identity), .integer(draft.version), .blob(Data(draft.text.utf8))])
+        guard db.changed else { return }
+        try db.query("DELETE FROM draft_files WHERE scope = ?", [.blob(identity)])
+        if !draft.attachments.isEmpty {
+            try db.query("INSERT INTO draft_files(scope, version, refs) VALUES (?, ?, ?)", [
+                .blob(identity), .integer(draft.version), .blob(try JSONEncoder().encode(draft.attachments))
+            ])
+        }
     }
 
     /// 先确保有可恢复的编辑版本。发件箱插入、消费版本推进和清空相应正文同成败。
     func enqueue(_ draft: MessageDraft, in scope: DeliveryScope,
                  mode: MessageDispatch.DispatchMode.Kind = .startImmediately) throws -> MessageDispatch {
-        guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw T3Error.storage }
+        guard draft.hasContent else { throw T3Error.storage }
         try save(draft, in: scope)
         let db = try database()
         let identity = try key(scope)
         let command = MessageDispatch(commandId: CommandID(UUID().uuidString)!, threadId: scope.threadId,
-                                      messageId: MessageID(UUID().uuidString)!, text: draft.text, mode: mode)
+                                      messageId: MessageID(UUID().uuidString)!, text: draft.text,
+                                      attachments: draft.attachments, mode: mode)
         let payload = try JSONEncoder().encode(command)
         try db.transaction {
+            let current = try load(scope).draft
+            guard current.version > draft.version || current == draft else { throw T3Error.storage }
             try db.query("""
                 INSERT INTO outbox(scope, version, message, payload)
                 SELECT scope, ?1, ?2, ?3 FROM drafts
@@ -101,14 +139,71 @@ actor DeliveryStore {
                 """, [.integer(draft.version), .blob(Data(command.messageId.rawValue.utf8)), .blob(payload),
                        .blob(identity), .blob(Data(draft.text.utf8))])
             guard db.changed else { throw T3Error.storage }
-            // 保留版本水位，同版本和更早的异步写回均无法复活已提交草稿。
-            try db.query("""
-                UPDATE drafts SET submitted = ?1, text = CASE WHEN version = ?1 THEN X'' ELSE text END
-                WHERE scope = ?2
-                """, [.integer(draft.version), .blob(identity)])
-            guard db.changed else { throw T3Error.storage }
+            try consume(draft.version, key: identity, db: db)
         }
         return command
+    }
+
+    private func consume(_ version: Int64, key identity: Data, db: LocalSQLite) throws {
+        try db.query("DELETE FROM draft_files WHERE scope = ? AND version = ?", [.blob(identity), .integer(version)])
+        // 保留版本水位，同版本和更早的异步写回均无法复活已提交草稿。
+        try db.query("""
+            UPDATE drafts SET submitted = ?1, text = CASE WHEN version = ?1 THEN X'' ELSE text END
+            WHERE scope = ?2 AND submitted < ?1
+            """, [.integer(version), .blob(identity)])
+        guard db.changed else { throw T3Error.storage }
+    }
+
+    /// 同一授权的每个项目保留一个待创建目标，关闭输入面板后可继续编辑或核对。
+    func newThreadScope(profile: ConnectionProfile, project: ProjectID) throws -> DeliveryScope {
+        let db = try database()
+        let owner = try JSONEncoder().encode([profile.id.uuidString, profile.environmentId, project.rawValue])
+        let candidate = DeliveryScope(profile: profile, threadId: ThreadID(UUID().uuidString)!)
+        try db.query("INSERT OR IGNORE INTO launches(owner, scope, payload) VALUES (?, ?, X'')",
+                     [.blob(owner), .blob(try key(candidate))])
+        var stored: DeliveryScope?
+        try db.query("SELECT scope FROM launches WHERE owner = ?", [.blob(owner)]) { row in
+            stored = try JSONDecoder().decode(DeliveryScope.self, from: db.data(row, 0))
+        }
+        guard let stored, stored.connectionId == profile.id, stored.environmentId == profile.environmentId else {
+            throw T3Error.storage
+        }
+        return stored
+    }
+
+    func commitLaunch(_ command: ThreadLaunch, in scope: DeliveryScope, draft: MessageDraft) throws {
+        guard command.threadId == scope.threadId, command.initialMessage.text == draft.text,
+              command.initialMessage.attachments == draft.attachments, draft.hasContent else { throw T3Error.storage }
+        try save(draft, in: scope)
+        let db = try database()
+        let identity = try key(scope)
+        let owner = try JSONEncoder().encode([scope.connectionId.uuidString, scope.environmentId, command.projectId.rawValue])
+        try db.transaction {
+            guard try load(scope).draft == draft else { throw T3Error.storage }
+            try db.query("UPDATE launches SET payload = ? WHERE owner = ? AND scope = ? AND length(payload) = 0",
+                         [.blob(try JSONEncoder().encode(command)), .blob(owner), .blob(identity)])
+            guard db.changed else { throw T3Error.storage }
+            try consume(draft.version, key: identity, db: db)
+        }
+    }
+
+    func finishLaunch(_ command: ThreadLaunch, in scope: DeliveryScope, rejected: Bool = false) throws {
+        let db = try database()
+        let identity = try key(scope)
+        try db.transaction {
+            let record = try load(scope)
+            guard record.launch == command else { throw T3Error.storage }
+            if rejected {
+                guard !record.draft.hasContent else { throw T3Error.storage }
+                let message = command.initialMessage
+                let restored = MessageDraft(version: record.draft.version + 1, text: message.text, attachments: message.attachments)
+                try write(restored, key: identity, db: db)
+                try db.query("UPDATE launches SET payload = X'' WHERE scope = ?", [.blob(identity)])
+            } else {
+                try db.query("DELETE FROM launches WHERE scope = ?", [.blob(identity)])
+            }
+            guard db.changed else { throw T3Error.storage }
+        }
     }
 
     @discardableResult
@@ -148,7 +243,19 @@ private extension LocalSQLite {
                 try query("PRAGMA user_version = 1")
             }
         case 1: break
+        case 2: return
         default: throw T3Error.storage
+        }
+        try transaction {
+            try query("""
+                CREATE TABLE IF NOT EXISTS draft_files(scope BLOB PRIMARY KEY NOT NULL,
+                                                       version INTEGER NOT NULL, refs BLOB NOT NULL)
+                """)
+            try query("""
+                CREATE TABLE IF NOT EXISTS launches(owner BLOB PRIMARY KEY NOT NULL,
+                                                    scope BLOB UNIQUE NOT NULL, payload BLOB NOT NULL)
+                """)
+            try query("PRAGMA user_version = 2")
         }
     }
 }

@@ -39,10 +39,17 @@ enum SimulatorCapture: String {
             _ = try await delivery.enqueue(MessageDraft(version: 1, text: "请保留已有的阅读位置。"), in: scope)
         }
         try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
+        var access = SessionAccess(canOperate: true, kind: .dpop)
+        access.uploads = UploadLimits(images: true, files: 52_428_800, questions: true)
+        let models = try JSONDecoder().decode(ModelCatalog.self, from: Data(Self.catalog.utf8))
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
-                                access: self == .offline ? nil : SessionAccess(canOperate: true, kind: .dpop),
+                                access: self == .offline ? nil : access,
                                 shell: shell, timeline: timeline, loadingHistory: false, historyIssue: nil)
-        store.showCapture(profile, update: update)
+        var second = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(Self.empty.utf8)))
+        try second.apply(.synchronized)
+        let other = LiveUpdate(phase: .synchronized, access: access, shell: shell, timeline: second,
+                               loadingHistory: false, historyIssue: nil)
+        store.showCapture(profile, update: update, models: models, alternate: other)
         return (check, store)
     }
 
@@ -66,20 +73,48 @@ enum SimulatorCapture: String {
         }
     }
 
+    private static let empty = #"""
+    {"snapshotSequence":20,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":0,
+     "projection":{"thread":{"id":"t2","projectId":"p","title":"适配深色模式"},
+       "runs":[],"messages":[],"runtimeRequests":[],"turnItems":[],"visibleTurnItems":[]}}
+    """#
+
+    private static let catalog = #"""
+    {"providers":[{"instanceId":"local","displayName":"开发环境","enabled":true,"installed":true,
+      "supportedRuntimeModes":["approval-required","auto-accept-edits","auto","full-access"],
+      "showInteractionModeToggle":true,"slashCommands":[{"name":"review","description":"审查当前改动"}],
+      "models":[{"slug":"studio-code","name":"Studio Code","isDefault":true,"capabilities":{"optionDescriptors":[
+        {"id":"reasoningEffort","role":"reasoning","label":"推理强度","type":"select",
+         "options":[{"id":"low","label":"低"},{"id":"medium","label":"中"},{"id":"high","label":"高"}]}]}},
+        {"slug":"studio-mini","name":"Studio Mini"}]}]}
+    """#
+
     private static let shell = #"""
     {"snapshotSequence":20,"projects":[
         {"id":"p","title":"阅读器","workspaceRoot":"/workspace/Reader"},
         {"id":"p2","title":"图标资源","workspaceRoot":"/workspace/Icons"}],
      "threads":[
         {"id":"t","projectId":"p","title":"修复列表滚动位置","status":"running","activeRunId":"r",
-         "modelSelection":{"model":"示例模型"},"updatedAt":"2026-12-29T00:00:00Z"},
-        {"id":"t2","projectId":"p","title":"适配深色模式","status":"idle","updatedAt":"2026-12-28T00:00:00Z"}],
-     "archivedThreads":[{"id":"t3","projectId":"p","title":"初始化工程","status":"idle","updatedAt":"2026-12-27T00:00:00Z"}]}
+         "runtimeMode":"approval-required","interactionMode":"default","branch":"main","activeProviderThreadId":"fixture-provider",
+         "modelSelection":{"instanceId":"local","model":"studio-code","options":[{"id":"reasoningEffort","value":"high"}]},"updatedAt":"2026-12-29T00:00:00Z"},
+        {"id":"child","projectId":"p","title":"嵌套检查","status":"running","updatedAt":"2026-12-29T00:00:00Z",
+         "lineage":{"parentThreadId":"t","relationshipToParent":"subagent"}},
+        {"id":"t2","projectId":"p","title":"适配深色模式","status":"idle","updatedAt":"2026-12-28T00:00:00Z",
+         "lineage":{"parentThreadId":"t","relationshipToParent":"fork"},"modelSelection":{"instanceId":"local","model":"studio-mini"}},
+        {"id":"a1","projectId":"p","title":"代码块与表格","status":"idle","updatedAt":"2026-12-27T12:00:00Z"},
+        {"id":"a2","projectId":"p","title":"优化加载性能","status":"idle","updatedAt":"2026-12-27T10:00:00Z"},
+        {"id":"a3","projectId":"p","title":"检查导入文件","status":"idle","updatedAt":"2026-12-27T01:00:00Z"},
+        {"id":"a4","projectId":"p","title":"改进阅读体验","status":"idle","updatedAt":"2026-12-27T00:00:00Z"},
+        {"id":"a5","projectId":"p2","title":"添加启动图标","status":"idle","updatedAt":"2026-12-26T00:00:00Z"}],
+     "archivedThreads":[{"id":"delegated","projectId":"p","title":"归档检查","status":"idle",
+         "delegatedFrom":{"environmentId":"remote","threadId":"t"},"updatedAt":"2026-12-27T00:00:00Z"},
+        {"id":"t3","projectId":"p","title":"初始化工程","status":"idle","updatedAt":"2026-12-27T00:00:00Z"}]}
     """#
 
     private static let thread = #"""
     {"snapshotSequence":18,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":4,
      "projection":{"thread":{"id":"t","projectId":"p","title":"修复列表滚动位置"},
+      "providerThreads":[{"id":"fixture-provider","appThreadId":"t","contextUsage":{"usedTokens":16384,"maxTokens":131072,"toolUses":4}}],
       "runs":[{"id":"r","threadId":"t","ordinal":1,"status":"running","userMessageId":"m"},
               {"id":"queued","threadId":"t","ordinal":2,"status":"queued","queuePosition":1,"userMessageId":"q"}],
       "messages":[{"id":"q","threadId":"t","role":"user","runId":"queued","text":"补充跨页滚动的回归用例。","streaming":false}],

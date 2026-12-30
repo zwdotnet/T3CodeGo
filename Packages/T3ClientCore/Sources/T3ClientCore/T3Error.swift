@@ -10,6 +10,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case historyBoundary, liveProtocol, ticketExpired
     case operateDenied, commandRejected, threadBusy, runChanged
     case queueChanged, requestChanged, interactionPending, interactionUnknown
+    case attachmentUnsupported, attachmentLimit, attachmentExpired, modelUnavailable, launchUnconfirmed
 
     public var errorDescription: String? {
         switch self {
@@ -48,6 +49,11 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .requestChanged: return "请求已更新或处理，请核对最新状态。"
         case .interactionPending: return "操作已提交，正在等待电脑确认。"
         case .interactionUnknown: return "尚未核实目标的最新状态，请稍后核对。"
+        case .attachmentUnsupported: return "当前电脑不支持此附件，请检查格式或上传权限。"
+        case .attachmentLimit: return "附件超过电脑允许的大小或数量，请移除或缩小后重试。"
+        case .attachmentExpired: return "附件引用已失效，请移除后重新选择。"
+        case .modelUnavailable: return "当前提供方未提供此选项，请刷新模型列表。"
+        case .launchUnconfirmed: return "尚未确认首条消息，请核对后再试。"
         }
     }
 }

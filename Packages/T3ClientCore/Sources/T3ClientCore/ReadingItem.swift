@@ -13,10 +13,11 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     public let exitCode: Int?
     // 旧版缓存没有这些关联字段，仍可离线显示。
     public let messageId: MessageID?
+    public internal(set) var attachments: [QueuedAttachment]?
     let local: Bool?
     let runId: String?
     let ordinal: UInt64?
-    let requestId: String?
+    public let requestId: String?
     let subagentId: String?
     let queuedInput: Bool?
 
@@ -24,6 +25,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
         let item = row.item
         local = row.visibility == .local
         messageId = item.messageId
+        attachments = item.attachments
         runId = item.runId
         ordinal = item.ordinal
         requestId = item.requestId
@@ -51,6 +53,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     init(_ message: ThreadMessage) {
         local = true
         messageId = message.id
+        attachments = message.attachments
         runId = message.runId
         ordinal = nil
         requestId = nil

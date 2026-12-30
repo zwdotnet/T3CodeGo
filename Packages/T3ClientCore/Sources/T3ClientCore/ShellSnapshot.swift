@@ -5,11 +5,22 @@ public struct ProjectSummary: Codable, Identifiable, Equatable, Sendable {
     public let title: String
     public let workspaceRoot: String
     public let archivedAt: String?
+    public let defaultModelSelection: ThreadListing.Model?
 }
 
 public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
     public struct PendingRequest: Codable, Equatable, Sendable { public let kind: String }
-    public struct Model: Codable, Equatable, Sendable { public let model: String }
+    public struct Lineage: Codable, Equatable, Sendable {
+        public let relationshipToParent: String?
+        public let parentThreadId: ThreadID?
+    }
+    public struct Delegation: Codable, Equatable, Sendable {
+        public let environmentId: String?
+        public let threadId: ThreadID?
+    }
+
+    public let lineage: Lineage?
+    public let delegatedFrom: Delegation?
     public let id: ThreadID
     public let projectId: ProjectID
     public let title: String
@@ -17,10 +28,26 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
     public let branch: String?
     public let status: String
     public let modelSelection: Model?
+    public let runtimeMode: String?
+    public let interactionMode: String?
+    public let activeProviderThreadId: String?
     public let activeRunId: RunID?
     public let activityRunStatus: String?
     public let pendingRuntimeRequest: PendingRequest?
     public let updatedAt: String
+
+    /// 对齐 T3 的 isDelegatedAppThread。普通 fork 也有父线程，仍是用户会话。
+    public var isSubagent: Bool {
+        lineage?.relationshipToParent == "subagent" || delegatedFrom != nil
+    }
+
+    public func parentID(in environment: String) -> ThreadID? {
+        guard isSubagent else { return nil }
+        if let source = delegatedFrom {
+            return source.environmentId == environment ? source.threadId : nil
+        }
+        return lineage?.parentThreadId
+    }
 }
 
 public struct ShellSnapshot: Codable, Equatable, Sendable {
@@ -48,6 +75,11 @@ public struct ShellSnapshot: Codable, Equatable, Sendable {
 
     public func thread(_ id: ThreadID) -> ThreadListing? {
         threads.first { $0.id == id } ?? archivedThreads.first { $0.id == id }
+    }
+
+    /// 过滤仅用于导航。保留父线程的子任务投影、订阅序号和原始缓存。
+    public func listedThreads(archived: Bool) -> [ThreadListing] {
+        (archived ? archivedThreads : threads).filter { !$0.isSubagent }
     }
 }
 

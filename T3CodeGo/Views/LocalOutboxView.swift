@@ -20,20 +20,25 @@ struct LocalOutboxView: View {
                     } else {
                         List(records) { record in
                             Section(header: Text(title(record.id)).textCase(nil)) {
-                                if !record.draft.text.isEmpty { entry("草稿", record.draft.text) }
+                                if !record.draft.text.isEmpty || !record.draft.attachments.isEmpty {
+                                    entry("草稿", record.draft.text, record.draft.attachments)
+                                }
+                                if let first = record.launch?.initialMessage {
+                                    entry("新对话 · 首条消息待核对", first.text, first.attachments)
+                                }
                                 ForEach(record.pending, id: \.messageId) { message in
-                                    entry("待核对 · " + String(message.messageId.rawValue.prefix(8)), message.text)
+                                    entry("待核对 · " + String(message.messageId.rawValue.prefix(8)), message.text, message.attachments)
                                 }
                             }
                         }
                         .privacySensitive()
                     }
                 } else if failed {
-                    Text("无法读取本机发件箱，请检查本机存储。")
+                    Text("无法读取草稿与待核对消息，请检查本机存储。")
                     Button("重试") { Task { await load() } }
                 } else { ProgressView() }
             }
-            .navigationTitle("本机发件箱")
+            .navigationTitle("草稿与待核对消息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .task { await load() }
@@ -48,10 +53,11 @@ struct LocalOutboxView: View {
         return name + " · " + (thread ?? scope.threadId.rawValue)
     }
 
-    private func entry(_ state: String, _ text: String) -> some View {
+    private func entry(_ state: String, _ text: String, _ files: [MessageDispatch.Attachment]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(state).font(.caption).foregroundColor(.secondary)
-            Text(verbatim: text).textSelection(.enabled)
+            if !text.isEmpty { Text(verbatim: text).textSelection(.enabled) }
+            ForEach(files) { item in Label(item.name, systemImage: "paperclip").font(.footnote) }
         }
     }
 

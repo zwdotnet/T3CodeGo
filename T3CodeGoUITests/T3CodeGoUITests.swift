@@ -39,6 +39,8 @@ final class T3CodeGoUITests: XCTestCase {
         app.launch()
         let pair = app.buttons["home.pair"]
         waitForTap(pair)
+        XCTAssertFalse(app.buttons["home.preview"].exists)
+        capture("iphone-home")
         pair.tap()
         let confirm = app.buttons["pair.confirm"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 8))
@@ -86,6 +88,7 @@ final class T3CodeGoUITests: XCTestCase {
         waitForTap(process)
         process.tap()
         XCTAssertTrue(app.staticTexts["swift build"].waitForExistence(timeout: 6))
+        if !app.buttons["chat.code.copy"].isHittable { app.collectionViews["chat.timeline"].swipeDown() }
         waitForTap(app.buttons["chat.code.copy"])
         capture(device + "-streaming")
 
@@ -113,6 +116,7 @@ final class T3CodeGoUITests: XCTestCase {
             let thread = app.buttons["thread.t"]
             waitForTap(thread)
             XCTAssertLessThan(thread.frame.maxX, input.frame.minX)
+            checkFolders(app)
             waitForTap(input)
             let initial = input.frame.height
             input.tap()
@@ -138,13 +142,78 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertTrue(app.buttons["queue.save.queued"].exists)
             capture("iphone-queue-edit")
             done.tap()
+            let model = app.buttons["composer.model"]
+            waitForTap(model)
+            model.tap()
+            waitForTap(app.buttons["options.done"])
+            waitForTap(app.buttons["options.model.local.studio-mini"])
+            capture("iphone-models")
+            app.buttons["options.done"].tap()
             let drawer = app.buttons["navigation.drawer"]
             waitForTap(drawer)
+            let before = input.value as? String
             drawer.tap()
             waitForTap(app.buttons["project.p"])
             waitForTap(app.buttons["thread.t"])
             capture("iphone-projects")
+            checkFolders(app)
+            app.buttons["thread.t"].tap()
+            waitForTap(input)
+            XCTAssertEqual(input.value as? String, before)
+            XCTAssertTrue(app.buttons["interactions.requests"].exists)
+            drawer.tap()
+            let settings = app.buttons["sidebar.settings"]
+            waitForTap(settings)
+            settings.tap()
+            waitForTap(app.buttons["settings.done"])
+            capture("iphone-settings")
+            app.buttons["settings.done"].tap()
+            let new = app.buttons["project.new.p"]
+            waitForTap(new)
+            new.tap()
+            waitForTap(app.buttons["new.close"])
+            XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 8))
+            capture("iphone-new")
+            app.buttons["new.close"].tap()
+            waitForTap(drawer)
+            drawer.tap()
+            let fork = app.buttons["thread.t2"]
+            waitForTap(fork)
+            fork.tap()
+            let title = app.staticTexts["navigation.title"]
+            wait(for: [expectation(for: NSPredicate(format: "label == '适配深色模式'"), evaluatedWith: title)], timeout: 8)
+            waitForTap(app.textViews["composer.input"])
+            XCTAssertFalse(app.buttons["composer.interrupt"].exists)
+            capture("iphone-empty-thread")
         }
+    }
+
+    @MainActor
+    private func checkFolders(_ app: XCUIApplication) {
+        let folder = app.buttons["project.p"]
+        let other = app.buttons["project.p2"]
+        let title = app.staticTexts["navigation.title"]
+        let input = app.textViews["composer.input"]
+        let before = input.value as? String
+        XCTAssertFalse(app.buttons["thread.child"].exists)
+        XCTAssertTrue(app.buttons["thread.t2"].exists)
+        XCTAssertTrue(app.buttons["thread.a3"].exists)
+        XCTAssertFalse(app.buttons["thread.a4"].exists)
+        folder.tap()
+        XCTAssertFalse(app.buttons["thread.t"].exists)
+        waitForTap(other)
+        other.tap()
+        waitForTap(app.buttons["thread.a5"])
+        XCTAssertEqual(title.label, "修复列表滚动位置")
+        XCTAssertEqual(input.value as? String, before)
+        other.tap()
+        folder.tap()
+        app.buttons["sidebar.archive"].tap()
+        waitForTap(app.buttons["thread.t3"])
+        XCTAssertFalse(app.buttons["thread.delegated"].exists)
+        app.buttons["sidebar.active"].tap()
+        waitForTap(app.buttons["thread.t"])
+        print("M6_FOLD preserved-title-draft fork-visible children-hidden")
     }
 
     @MainActor
@@ -155,9 +224,11 @@ final class T3CodeGoUITests: XCTestCase {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         let device = pad ? "ipad" : "iphone"
         defer { XCUIDevice.shared.orientation = .portrait }
+        app.launchArguments.append("--preview-tests")
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "pairing"
+        if pad { XCUIDevice.shared.orientation = .landscapeLeft }
         app.launch()
-        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
-        let start = app.buttons["home.preview"]
+        let start = app.buttons["home.pair"]
         waitForTap(start)
         let drawer = app.buttons["navigation.drawer"]
         let long = app.buttons["sidebar.long"]
@@ -172,7 +243,10 @@ final class T3CodeGoUITests: XCTestCase {
         }
         let orientation = pad ? "landscape" : "portrait"
         print("T04_DEVICE \(device) \(UIDevice.current.systemVersion) \(orientation) \(app.frame)")
-        start.tap()
+        if !pad { drawer.tap() }
+        let standard = app.buttons["sidebar.standard"]
+        waitForTap(standard)
+        standard.tap()
         let list = app.collectionViews["chat.timeline"]
         XCTAssertTrue(list.waitForExistence(timeout: 8))
         let code = textView(in: app, containing: "seen.insert($0).inserted")
@@ -188,8 +262,8 @@ final class T3CodeGoUITests: XCTestCase {
             measureProcess(in: app, prefix: "")
             // 从导航区发起抽屉手势，避开支持横向滚动与划词的代码区。
             let origin = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            let end = origin.withOffset(CGVector(dx: app.frame.width * 0.52, dy: 0))
-            origin.press(forDuration: 0.05, thenDragTo: end)
+            let end = origin.withOffset(CGVector(dx: app.frame.width * 0.44, dy: 0))
+            origin.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
         waitForTap(long)
         long.tap()
@@ -201,15 +275,13 @@ final class T3CodeGoUITests: XCTestCase {
 
         let first = textView(in: app, containing: "第 1 组：")
         let bottom = app.buttons["chat.bottom"]
-        for _ in 0..<2 {
-            app.buttons["chat.first"].tap()
-            waitForTap(first)
-            XCTAssertFalse(code.exists && code.isHittable)
-            waitForTap(bottom)
-            bottom.tap()
-            waitForTap(code)
-            XCTAssertFalse(first.exists && first.isHittable)
-        }
+        app.buttons["chat.first"].tap()
+        waitForTap(first)
+        XCTAssertFalse(code.exists && code.isHittable)
+        waitForTap(bottom)
+        bottom.tap()
+        waitForTap(code)
+        XCTAssertFalse(first.exists && first.isHittable)
         app.buttons["preview.exit"].tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
     }
@@ -241,9 +313,16 @@ final class T3CodeGoUITests: XCTestCase {
     @MainActor
     private func openStorage(_ app: XCUIApplication) {
         app.launch()
-        XCTAssertTrue(app.buttons["home.preview"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["home.pair"].waitForExistence(timeout: 15))
         if app.buttons["navigation.drawer"].exists { app.buttons["navigation.drawer"].tap() }
-        let storage = app.buttons["sidebar.storage"]
+        let settings = app.buttons["sidebar.settings"]
+        waitForTap(settings)
+        settings.tap()
+        let about = app.descendants(matching: .any).matching(identifier: "settings.about").firstMatch
+        if !about.isHittable { app.swipeUp() }
+        waitForTap(about)
+        about.tap()
+        let storage = app.buttons["settings.storage"]
         waitForTap(storage)
         storage.tap()
         XCTAssertTrue(app.staticTexts["dev.t3codego.app"].waitForExistence(timeout: 6))

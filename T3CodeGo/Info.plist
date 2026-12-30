@@ -27,7 +27,11 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>T3CodeGo 需要访问局域网，以连接你选择的电脑上的 T3 Code 服务。</string>
     <key>NSCameraUsageDescription</key>
-    <string>T3CodeGo 使用相机扫描电脑上显示的 T3 Code 配对二维码。</string>
+    <string>T3CodeGo 使用相机扫描电脑上的配对二维码，或拍摄你选择发送的图片。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>T3CodeGo 将你说的话在设备上转写到当前会话的草稿。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>T3CodeGo 使用设备端语音识别填写草稿，由你确认后发送文字。</string>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>UIApplicationSceneManifest</key>

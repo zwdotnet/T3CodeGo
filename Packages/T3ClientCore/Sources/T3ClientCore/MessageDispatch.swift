@@ -19,7 +19,7 @@ public enum DispatchResult: Equatable, Sendable {
     case confirmed
 }
 
-/// 手机用户提交的 message.dispatch 子集。只允许外部构造纯文本命令。
+/// 手机用户提交的 message.dispatch 子集。附件只携带已上传的引用。
 public struct MessageDispatch: RPCPayload, Decodable, Equatable {
     public static let method = "orchestration.dispatchCommand"
 
@@ -40,8 +40,7 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
         public let type: Kind
     }
 
-    // 保留上游固定样例中的已有附件描述和模型选择。上传和模型切换各自有独立契约。
-    public struct Attachment: Codable, Equatable, Sendable {
+    public struct Attachment: Codable, Equatable, Identifiable, Sendable {
         public enum Kind: String, Codable, Sendable { case image, file }
 
         public struct Origin: Codable, Equatable, Sendable {
@@ -55,6 +54,41 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
         public let mimeType: String
         public let sizeBytes: UInt64
         public let source: Origin?
+
+        private enum CodingKeys: CodingKey { case type, id, name, mimeType, sizeBytes, fullSizeBytes, source }
+
+        init(type: Kind, id: String, name: String, mimeType: String, sizeBytes: UInt64) {
+            self.type = type
+            self.id = id
+            self.name = name
+            self.mimeType = mimeType
+            self.sizeBytes = sizeBytes
+            source = nil
+        }
+
+        public init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            type = try fields.decode(Kind.self, forKey: .type)
+            id = try fields.decode(String.self, forKey: .id)
+            name = try fields.decode(String.self, forKey: .name)
+            mimeType = try fields.decode(String.self, forKey: .mimeType)
+            sizeBytes = try fields.decodeIfPresent(UInt64.self, forKey: .fullSizeBytes)
+                ?? fields.decode(UInt64.self, forKey: .sizeBytes)
+            source = try fields.decodeIfPresent(Origin.self, forKey: .source)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(type, forKey: .type)
+            try fields.encode(id, forKey: .id)
+            try fields.encode(name, forKey: .name)
+            try fields.encode(mimeType, forKey: .mimeType)
+            // v2 大文件仍给旧客户端发送 50 MiB 的兼容尺寸。
+            let legacyLimit: UInt64 = 50 * 1024 * 1024
+            try fields.encode(min(sizeBytes, legacyLimit), forKey: .sizeBytes)
+            if sizeBytes > legacyLimit { try fields.encode(sizeBytes, forKey: .fullSizeBytes) }
+            try fields.encodeIfPresent(source, forKey: .source)
+        }
     }
 
     public struct ModelSelection: Codable, Equatable, Sendable {
@@ -76,6 +110,7 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
     public let dispatchMode: DispatchMode
 
     public init(commandId: CommandID, threadId: ThreadID, messageId: MessageID, text: String,
+                attachments: [Attachment] = [],
                 mode: DispatchMode.Kind = .startImmediately) {
         type = .messageDispatch
         createdBy = .user
@@ -84,7 +119,7 @@ public struct MessageDispatch: RPCPayload, Decodable, Equatable {
         self.threadId = threadId
         self.messageId = messageId
         self.text = text
-        attachments = []
+        self.attachments = attachments
         modelSelection = nil
         deliveryIntent = nil
         explicitQueue = mode == .queueAfterActive ? true : nil

@@ -1,10 +1,10 @@
 import Foundation
 
-public struct QueuedAttachment: Decodable, Equatable, Sendable {
+public struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String
-    let sizeBytes: UInt64?
-    let mimeType: String?
+    public let sizeBytes: UInt64?
+    public let mimeType: String?
 }
 
 public struct QueuedMessage: Identifiable, Equatable, Sendable {
@@ -98,9 +98,11 @@ public struct PendingRequest: Identifiable, Equatable, Sendable {
 
     public func canAnswer(_ drafts: [String: QuestionDraft]) -> Bool { answers(drafts) != nil }
 
-    public func answer(_ drafts: [String: QuestionDraft]) -> InteractionCommand? {
-        guard let values = answers(drafts) else { return nil }
-        return InteractionCommand(request: self, answers: values)
+    public func answer(_ drafts: [String: QuestionDraft],
+                       attachments: [String: [MessageDispatch.Attachment]] = [:]) -> InteractionCommand? {
+        guard let values = answers(drafts), Set(attachments.keys).isSubset(of: Set(questions.map(\.id))) else { return nil }
+        let included = attachments.filter { !$0.value.isEmpty }
+        return InteractionCommand(request: self, answers: values, attachments: included.isEmpty ? nil : included)
     }
 
     private func answers(_ drafts: [String: QuestionDraft]) -> [String: QuestionAnswer]? {
@@ -148,9 +150,11 @@ public struct InteractionCommand: RPCPayload, Equatable {
     private let decision: String?
     private let feedback: String?
     private let answers: [String: QuestionAnswer]?
+    let attachmentsByQuestionId: [String: [MessageDispatch.Attachment]]?
 
     private enum CodingKeys: CodingKey {
         case type, commandId, threadId, runId, requestId, text, decision, feedback, answers
+        case attachmentsByQuestionId
     }
 
     fileprivate init(queue: QueuedMessage, text: String?) {
@@ -165,10 +169,11 @@ public struct InteractionCommand: RPCPayload, Equatable {
         decision = nil
         feedback = nil
         answers = nil
+        attachmentsByQuestionId = nil
     }
 
     fileprivate init(request: PendingRequest, decision: String? = nil, feedback: String? = nil,
-                     answers: [String: QuestionAnswer]? = nil) {
+                     answers: [String: QuestionAnswer]? = nil, attachments: [String: [MessageDispatch.Attachment]]? = nil) {
         originalQueue = nil
         originalRequest = request
         type = "runtime-request.respond"
@@ -180,6 +185,7 @@ public struct InteractionCommand: RPCPayload, Equatable {
         self.decision = decision
         self.feedback = feedback
         self.answers = answers
+        attachmentsByQuestionId = attachments
     }
 
     public func matches(_ timeline: ThreadTimeline) -> Bool {

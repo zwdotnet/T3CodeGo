@@ -205,6 +205,9 @@ public actor LiveWorkspace {
             try await channel.send(JSONEncoder().encode(RPCControl("Pong")))
             return
         case .pong: awaitingPong = false; return
+        case .reply(let id, let reply):
+            finish(id, with: .success(reply))
+            return
         case .receipt(let id, let response):
             if case .failure(let error) = response {
                 if error == .operateDenied, let access {
@@ -213,7 +216,7 @@ public actor LiveWorkspace {
                     revokeIfNeeded(error, epoch)
                 }
             }
-            finish(id, with: response)
+            finish(id, with: response.map(RPCReply.sequence))
             if let terminalError { throw terminalError }
             return
         case .exit(_, let error): throw error ?? T3Error.network
@@ -318,7 +321,7 @@ public actor LiveWorkspace {
 
 extension LiveWorkspace {
     private struct ReceiptWaiter {
-        let completion: CheckedContinuation<UInt64, Error>
+        let completion: CheckedContinuation<RPCReply, Error>
         let sender: Task<Void, Never>
         let deadline: Task<Void, Never>
     }
@@ -343,7 +346,9 @@ extension LiveWorkspace {
         } else {
             guard liveControls.canStart, freshControls.canStart else { throw T3Error.threadBusy }
         }
-        let sequence = try await transmit(message, id: message.commandId, connection: connection)
+        try access?.uploads.verify(message.attachments)
+        guard case .sequence(let sequence) = try await transmit(message, id: message.commandId, connection: connection)
+        else { throw T3Error.invalidResponse }
         return .submitted(sequence: sequence)
     }
 
@@ -418,6 +423,10 @@ extension LiveWorkspace {
             queuePublication()
             throw command.conflict
         }
+        if let groups = command.attachmentsByQuestionId {
+            guard let limits = access?.uploads, limits.questions else { throw T3Error.attachmentUnsupported }
+            for group in groups.values { try limits.verify(group) }
+        }
         // 回执不关闭卡片，只有目标自身的权威事件或核对结果可以改变它。
         _ = try await transmit(command, id: command.commandId, connection: connection)
     }
@@ -449,7 +458,7 @@ extension LiveWorkspace {
 
     private func observe(_ current: SessionAccess) {
         // 同一条连接只可降权。重新签票并完成订阅后才重新启用写入口。
-        if !current.canOperate, access?.canOperate == true {
+        if let previous = access, previous.canOperate && (!current.canOperate || previous.uploads != current.uploads) {
             access = current
             queuePublication()
         }
@@ -467,10 +476,11 @@ extension LiveWorkspace {
         }
     }
 
-    private func transmit<Command: RPCPayload>(_ command: Command, id: CommandID, connection: UUID) async throws -> UInt64 {
+    private func transmit<Command: RPCPayload>(_ command: Command, id: CommandID, connection: UUID) async throws -> RPCReply {
         try Task.checkCancellation()
-        guard access?.canOperate == true else { throw T3Error.operateDenied }
-        guard let socket, connection == epoch, phase == .synchronized else { throw T3Error.network }
+        let readOnly = Command.method == ReadModelCatalog.method || Command.method == ReadAttachment.method
+        guard let access, readOnly || access.canOperate else { throw T3Error.operateDenied }
+        guard let socket, connection == epoch, phase == .synchronized, terminalError == nil else { throw T3Error.network }
         let frame = try routes.start(.command(id), command)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -497,11 +507,121 @@ extension LiveWorkspace {
         if connection == epoch { finish(id, with: .failure(.network)) }
     }
 
-    private func finish(_ id: CommandID, with result: Result<UInt64, T3Error>) {
+    private func finish(_ id: CommandID, with result: Result<RPCReply, T3Error>) {
         guard let waiter = awaitingReceipt.removeValue(forKey: id) else { return }
         routes.retire(id)
         waiter.deadline.cancel()
         waiter.sender.cancel()
         waiter.completion.resume(with: result.mapError { $0 as Error })
     }
+}
+
+extension LiveWorkspace {
+    private func checkedShell(_ connection: UUID) async throws -> ShellSnapshot {
+        do {
+            let result = try await session.shell()
+            try Task.checkCancellation()
+            guard epoch == connection, phase == .synchronized, terminalError == nil else { throw T3Error.network }
+            observe(result.access)
+            return result.snapshot.snapshotSequence >= shell.snapshotSequence ? result.snapshot : shell
+        } catch {
+            revokeIfNeeded(error, connection)
+            throw error
+        }
+    }
+
+    public func models() async throws -> ModelCatalog {
+        let connection = epoch
+        let result = try await transmit(ReadModelCatalog(), id: CommandID(UUID().uuidString)!, connection: connection)
+        guard connection == epoch, case .catalog(let catalog) = result else { throw T3Error.invalidResponse }
+        return catalog
+    }
+
+    public func change(_ setting: ThreadSetting, scope: DeliveryScope, windowID: UUID) async throws {
+        let connection = epoch
+        _ = try selected(scope, windowID, connection)
+        let fresh = try await checkedShell(connection)
+        _ = try selected(scope, windowID, connection)
+        guard let current = fresh.threads.first(where: { $0.id == scope.threadId }), !current.isSubagent,
+              current.projectId == timeline?.projectId else { throw T3Error.threadUnavailable }
+        let command = try SetThreadOption(setting, threadId: scope.threadId)
+        _ = try await transmit(command, id: command.commandId, connection: connection)
+        _ = try selected(scope, windowID, connection)
+        // 增量可能先于回执送达。否则用权威快照核对，不能将客户端的选择当成已生效的配置。
+        if let value = shell.thread(scope.threadId), setting.matches(value) { return }
+        let confirmed = try await checkedShell(connection)
+        _ = try selected(scope, windowID, connection)
+        guard let value = confirmed.thread(scope.threadId), setting.matches(value) else { throw T3Error.commandRejected }
+        try shell.apply(.snapshot(confirmed))
+        queuePublication()
+    }
+
+    public func launch(_ command: ThreadLaunch, scope: DeliveryScope) async throws -> ShellSnapshot {
+        guard scope == DeliveryScope(profile: session.profile, threadId: command.threadId),
+              command.modelSelection.configured else { throw T3Error.threadMismatch }
+        guard submitting.insert(command.commandId).inserted else { throw T3Error.threadBusy }
+        defer { submitting.remove(command.commandId) }
+        let connection = epoch
+        var fresh = try await checkedShell(connection)
+        if fresh.thread(command.threadId) == nil {
+            guard fresh.projects.contains(where: { $0.id == command.projectId && $0.archivedAt == nil }) else {
+                throw T3Error.threadUnavailable
+            }
+            try access?.uploads.verify(command.initialMessage.attachments)
+            let reply = try await transmit(command, id: command.commandId, connection: connection)
+            guard case .launched(let receipt) = reply, receipt.threadId == command.threadId,
+                  receipt.projection.thread.id == command.threadId,
+                  receipt.projection.thread.projectId == command.projectId else { throw T3Error.threadMismatch }
+            fresh = try await checkedShell(connection)
+        }
+        // 既有 threadId 只核对，避免服务器已创建但退出回包丢失时再发一次。
+        guard let listing = fresh.thread(command.threadId), listing.projectId == command.projectId,
+              !listing.isSubagent else { throw T3Error.launchUnconfirmed }
+        do {
+            let result = try await session.thread(listing)
+            guard connection == epoch else { throw T3Error.network }
+            observe(result.access)
+            var history = ThreadTimeline(snapshot: result.snapshot)
+            while !history.confirmedUserMessageIDs.contains(command.initialMessage.messageId) {
+                guard let page = history.nextPage else { throw T3Error.launchUnconfirmed }
+                let response = try await session.history(page)
+                guard connection == epoch else { throw T3Error.network }
+                observe(response.access)
+                try history.prepend(response.page, for: page)
+            }
+            return fresh.snapshotSequence >= shell.snapshotSequence ? fresh : shell
+        } catch {
+            revokeIfNeeded(error, connection)
+            throw error
+        }
+    }
+
+    #if canImport(Darwin)
+    public func upload(_ file: URL, info: AttachmentUpload, forQuestion: Bool) async throws -> MessageDispatch.Attachment {
+        let connection = epoch
+        _ = try await checkedShell(connection)
+        guard let access, access.canOperate, !forQuestion || access.uploads.questions else { throw T3Error.operateDenied }
+        try access.uploads.validate(info)
+        let response = try await transmit(info, id: CommandID(UUID().uuidString)!, connection: connection)
+        guard case .ticket(let ticket) = response, epoch == connection else { throw T3Error.invalidResponse }
+        let value = try await AttachmentTransfer.upload(file, info: info, ticket: ticket, base: session.profile.baseURL)
+        guard connection == epoch, self.access?.canOperate == true else { throw T3Error.sessionChanged }
+        return value
+    }
+
+    public func download(id: String, name: String, mimeType: String?) async throws -> URL {
+        guard AttachmentTicket.validID(id) else { throw T3Error.attachmentExpired }
+        let connection = epoch
+        let resource = ReadAttachment.Resource(attachmentId: id, fileName: name, mimeType: mimeType)
+        let reply = try await transmit(ReadAttachment(resource: resource), id: CommandID(UUID().uuidString)!,
+                                       connection: connection)
+        guard case .ticket(let ticket) = reply, epoch == connection else { throw T3Error.invalidResponse }
+        let file = try await AttachmentTransfer.download(ticket, base: session.profile.baseURL)
+        guard epoch == connection, access != nil else {
+            try? FileManager.default.removeItem(at: file)
+            throw T3Error.sessionChanged
+        }
+        return file
+    }
+    #endif
 }
