@@ -65,7 +65,7 @@ final class T3CodeGoUITests: XCTestCase {
     @MainActor
     func testCandidateWorkspace() {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
-        executionTimeAllowance = pad ? 420 : 300
+        executionTimeAllowance = pad ? 420 : 600
         let device = pad ? "ipad" : "iphone"
         let app = XCUIApplication()
         app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
@@ -82,6 +82,8 @@ final class T3CodeGoUITests: XCTestCase {
             XCUIDevice.shared.orientation = .portrait
         }
         waitForTap(input)
+        let draft = input.value as? String
+        XCTAssertEqual(draft, "再检查一下空列表的情况。")
         waitForTap(app.buttons["composer.interrupt"])
         waitForTap(app.buttons["composer.queue"])
         let process = app.buttons["chat.process.1:ttool"]
@@ -118,6 +120,8 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertLessThan(thread.frame.maxX, input.frame.minX)
             checkFolders(app)
             waitForTap(input)
+            XCTAssertEqual(app.staticTexts["navigation.title"].label, "修复列表滚动位置")
+            XCTAssertEqual(input.value as? String, draft)
             let initial = input.frame.height
             input.tap()
             let keyboard = app.keyboards.firstMatch
@@ -151,7 +155,12 @@ final class T3CodeGoUITests: XCTestCase {
             app.buttons["options.done"].tap()
             let drawer = app.buttons["navigation.drawer"]
             waitForTap(drawer)
-            let before = input.value as? String
+            // 在同一段工作区录屏中保留松手回落和点选切换，比较输入栏、标题和气泡的位移。
+            let title = app.staticTexts["navigation.title"]
+            let origin = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let end = origin.withOffset(CGVector(dx: app.frame.width * 0.16, dy: 0))
+            origin.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            waitForTap(drawer)
             drawer.tap()
             waitForTap(app.buttons["project.p"])
             waitForTap(app.buttons["thread.t"])
@@ -159,7 +168,8 @@ final class T3CodeGoUITests: XCTestCase {
             checkFolders(app)
             app.buttons["thread.t"].tap()
             waitForTap(input)
-            XCTAssertEqual(input.value as? String, before)
+            XCTAssertEqual(title.label, "修复列表滚动位置")
+            XCTAssertEqual(input.value as? String, draft)
             XCTAssertTrue(app.buttons["interactions.requests"].exists)
             drawer.tap()
             let settings = app.buttons["sidebar.settings"]
@@ -180,8 +190,7 @@ final class T3CodeGoUITests: XCTestCase {
             let fork = app.buttons["thread.t2"]
             waitForTap(fork)
             fork.tap()
-            let title = app.staticTexts["navigation.title"]
-            wait(for: [expectation(for: NSPredicate(format: "label == '适配深色模式'"), evaluatedWith: title)], timeout: 8)
+            wait(for: [expectation(for: NSPredicate(format: "label == '适配深色模式'"), evaluatedWith: title)], timeout: 25)
             waitForTap(app.textViews["composer.input"])
             XCTAssertFalse(app.buttons["composer.interrupt"].exists)
             capture("iphone-empty-thread")
@@ -192,22 +201,24 @@ final class T3CodeGoUITests: XCTestCase {
     private func checkFolders(_ app: XCUIApplication) {
         let folder = app.buttons["project.p"]
         let other = app.buttons["project.p2"]
-        let title = app.staticTexts["navigation.title"]
-        let input = app.textViews["composer.input"]
-        let before = input.value as? String
         XCTAssertFalse(app.buttons["thread.child"].exists)
         XCTAssertTrue(app.buttons["thread.t2"].exists)
         XCTAssertTrue(app.buttons["thread.a3"].exists)
         XCTAssertFalse(app.buttons["thread.a4"].exists)
         folder.tap()
-        XCTAssertFalse(app.buttons["thread.t"].exists)
+        // SwiftUI 收起时会暂时保留退出行，等辅助功能树同步后再操作相邻项目。
+        waitForRemoval(app.buttons["thread.t"])
         waitForTap(other)
         other.tap()
         waitForTap(app.buttons["thread.a5"])
-        XCTAssertEqual(title.label, "修复列表滚动位置")
-        XCTAssertEqual(input.value as? String, before)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCTAssertEqual(app.staticTexts["navigation.title"].label, "修复列表滚动位置")
+            XCTAssertEqual(app.textViews["composer.input"].value as? String, "再检查一下空列表的情况。")
+        }
         other.tap()
+        waitForRemoval(app.buttons["thread.a5"])
         folder.tap()
+        waitForTap(app.buttons["thread.t"])
         app.buttons["sidebar.archive"].tap()
         waitForTap(app.buttons["thread.t3"])
         XCTAssertFalse(app.buttons["thread.delegated"].exists)
@@ -360,7 +371,14 @@ final class T3CodeGoUITests: XCTestCase {
     @MainActor
     private func waitForTap(_ element: XCUIElement) {
         let ready = NSPredicate(format: "exists == true AND isHittable == true AND isEnabled == true")
-        wait(for: [expectation(for: ready, evaluatedWith: element)], timeout: 8)
+        // Intel 云端一次完整的存在、命中和启用查询可能超过 8 秒。条件满足即返回。
+        wait(for: [expectation(for: ready, evaluatedWith: element)], timeout: 25)
+    }
+
+    @MainActor
+    private func waitForRemoval(_ element: XCUIElement) {
+        let removed = NSPredicate(format: "exists == false")
+        wait(for: [expectation(for: removed, evaluatedWith: element)], timeout: 25)
     }
 
     @MainActor
