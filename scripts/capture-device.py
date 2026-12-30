@@ -1,0 +1,135 @@
+"""用 libimobiledevice 采集已连接真机的当前画面，原图仅保存在本机 build 目录。"""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENES = {
+    'startup': 'iPad 竖屏启动卡住时截图，正常进入按 s 跳过',
+    'version': '侧栏 → 本机存储检查，显示版本和构建号',
+    'pairing': '确认电脑页，隐藏链接、二维码和个人信息',
+    'projects': '隔离测试项目列表',
+    'thread': '普通测试会话与代码',
+    'streaming': '生成中与工具进度',
+    'expanded': '展开过程',
+    'long': '长会话阅读位置',
+    'queue': '排队消息编辑',
+    'approval': '审批选项',
+    'question': '提问与选择',
+    'offline': '离线待核对与草稿',
+    'keyboard': '键盘与输入栏',
+}
+
+
+def candidate():
+    project = (ROOT / 'project.yml').read_text(encoding='utf-8')
+    version = re.search(r'MARKETING_VERSION: "([0-9.]+)"', project)[1]
+    build = re.search(r'CURRENT_PROJECT_VERSION: "([0-9]+)"', project)[1]
+    folder = ROOT / 'build' / f'{version}-{build}'
+    ipa = folder / 'T3CodeGo-iOS15-TrollStore.ipa'
+    checksum = folder / (ipa.name + '.sha256')
+    if not ipa.is_file() or not checksum.is_file():
+        raise SystemExit(f'请先将候选 IPA 和校验文件放到 {folder}')
+    digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
+    if checksum.read_text(encoding='utf-8').split()[:1] != [digest]:
+        raise SystemExit('候选 IPA 校验失败')
+    with zipfile.ZipFile(ipa) as archive:
+        info = plistlib.loads(archive.read('Payload/T3CodeGo.app/Info.plist'))
+    if (info['CFBundleIdentifier'], info['CFBundleShortVersionString'], info['CFBundleVersion']) != (
+            'dev.t3codego.app', version, build):
+        raise SystemExit('IPA 与工程的版本或应用标识不同')
+    print(f'本机候选 {version}（{build}），请在版本截图中核对实际安装版本。')
+    return folder, dict(version=version, build=build, sha256=digest)
+
+
+def find_tool(tool):
+    portable = ROOT / 'build' / 'tools' / 'libimobiledevice'
+    return shutil.which(tool) or shutil.which(tool, path=str(portable))
+
+
+def run(tool, *arguments):
+    executable = find_tool(tool)
+    if not executable:
+        raise SystemExit(f'缺少 libimobiledevice 命令 {tool}')
+    try:
+        result = subprocess.run([executable, *arguments], capture_output=True, timeout=20, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        if tool == 'idevice_id':
+            raise SystemExit('无法枚举 USB 设备，请检查 Apple 移动设备服务和连接。') from None
+        raise SystemExit(f'{tool} 未完成。请检查 USB 信任、设备解锁和开发者磁盘映像挂载状态。') from None
+    return result.stdout.decode('utf-8', errors='replace').strip()
+
+
+def connected_device():
+    devices = run('idevice_id', '-l').splitlines()
+    if len(devices) != 1:
+        raise SystemExit(f'识别到 {len(devices)} 台 USB 设备，请只连接待验的一台。')
+    device = devices[0]
+    model = run('ideviceinfo', '-u', device, '-k', 'ProductType')
+    system = run('ideviceinfo', '-u', device, '-k', 'ProductVersion')
+    if not re.fullmatch(r'(?:iPhone|iPad)\d+,\d+', model) or not re.fullmatch(r'\d+(?:\.\d+)+', system):
+        raise SystemExit('未能确认 iPhone 或 iPad 的型号和系统版本')
+    print(f'已连接 {model}，系统 {system}')
+    return device, dict(model=model, system=system)
+
+
+def capture(device, scene, folder, package, hardware):
+    with tempfile.TemporaryDirectory(dir=folder) as staging:
+        image = Path(staging) / 'screen.png'
+        run('idevicescreenshot', '-u', device, str(image))
+        if not image.is_file():
+            raise SystemExit('截图命令未生成文件，请检查设备上的截图服务。')
+        raw = image.read_bytes()
+    if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+        extension = 'png'
+    elif raw.startswith((b'MM\x00*', b'II*\x00')):
+        extension = 'tiff'
+    else:
+        raise SystemExit('未获得 PNG 或 TIFF 截图')
+    now = datetime.now(timezone.utc)
+    path = folder / f'{now:%Y%m%dT%H%M%S%fZ}-{scene}.{extension}'
+    with path.open('xb') as target:
+        target.write(raw)
+    record = dict(source='physical-usb', capturedAt=now.isoformat(), scene=scene,
+                  device=hardware, localIPA=package, image=path.name, sha256=hashlib.sha256(raw).hexdigest())
+    path.with_suffix('.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    print(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('scenes', nargs='*', metavar='画面', help='按顺序填写 ' + '、'.join(SCENES))
+    args = parser.parse_args()
+    for scene in args.scenes:
+        if scene not in SCENES:
+            parser.error('画面名称可用 ' + '、'.join(SCENES))
+    folder, package = candidate()
+    device, hardware = connected_device()
+    if not args.scenes:
+        print('连接检查完成。指定画面名后可按提示截图。')
+        return
+    output = folder / 'device'
+    output.mkdir(exist_ok=True)
+    print('仅使用脱敏测试内容，隐藏凭据、二维码、通知和真实正文。回车采集当前画面，s 跳过，q 结束。')
+    for scene in args.scenes:
+        answer = input(SCENES[scene] + ' > ').strip().lower()
+        while answer not in ('', 's', 'q'):
+            answer = input('请按回车采集当前画面，s 跳过，q 结束 > ').strip().lower()
+        if answer == 'q':
+            break
+        if not answer:
+            capture(device, scene, output, package, hardware)
+
+
+if __name__ == '__main__':
+    main()
