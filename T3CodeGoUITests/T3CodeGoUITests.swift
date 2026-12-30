@@ -39,8 +39,6 @@ final class T3CodeGoUITests: XCTestCase {
         app.launch()
         let pair = app.buttons["home.pair"]
         waitForTap(pair)
-        XCTAssertFalse(app.buttons["home.preview"].exists)
-        capture("iphone-home")
         pair.tap()
         let confirm = app.buttons["pair.confirm"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 8))
@@ -122,18 +120,6 @@ final class T3CodeGoUITests: XCTestCase {
             waitForTap(input)
             XCTAssertEqual(app.staticTexts["navigation.title"].label, "修复列表滚动位置")
             XCTAssertEqual(input.value as? String, draft)
-            let initial = input.frame.height
-            input.tap()
-            let keyboard = app.keyboards.firstMatch
-            XCTAssertTrue(keyboard.waitForExistence(timeout: 30))
-            input.typeText("\na\nb\nc\nd\ne\nf\ng")
-            let expanded = input.frame.height
-            print("M5_INPUT ipad initial=\(initial) expanded=\(expanded) editorBottom=\(input.frame.maxY) keyboardTop=\(keyboard.frame.minY)")
-            capture("ipad-keyboard")
-            XCTAssertGreaterThanOrEqual(initial, 36)
-            XCTAssertLessThan(initial, expanded)
-            XCTAssertEqual(expanded, 132, accuracy: 0.5)
-            XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY)
         } else {
             let queue = app.buttons["interactions.queue"]
             waitForTap(queue)
@@ -171,30 +157,95 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertEqual(title.label, "修复列表滚动位置")
             XCTAssertEqual(input.value as? String, draft)
             XCTAssertTrue(app.buttons["interactions.requests"].exists)
-            drawer.tap()
-            let settings = app.buttons["sidebar.settings"]
-            waitForTap(settings)
-            settings.tap()
-            waitForTap(app.buttons["settings.done"])
-            capture("iphone-settings")
-            app.buttons["settings.done"].tap()
-            let new = app.buttons["project.new.p"]
-            waitForTap(new)
-            new.tap()
-            waitForTap(app.buttons["new.close"])
-            XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 8))
-            capture("iphone-new")
-            app.buttons["new.close"].tap()
-            waitForTap(drawer)
-            drawer.tap()
-            let fork = app.buttons["thread.t2"]
-            waitForTap(fork)
-            fork.tap()
-            wait(for: [expectation(for: NSPredicate(format: "label == '适配深色模式'"), evaluatedWith: title)], timeout: 25)
-            waitForTap(app.textViews["composer.input"])
-            XCTAssertFalse(app.buttons["composer.interrupt"].exists)
-            capture("iphone-empty-thread")
         }
+    }
+
+    // 将系统键盘与各面板从长工作区流程拆开，失败时只需重新选取对应入口。
+    @MainActor
+    func testCandidateHomeAndSettings() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        executionTimeAllowance = 240
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "pairing"
+        app.launch()
+        waitForTap(app.buttons["home.pair"])
+        XCTAssertFalse(app.buttons["home.preview"].exists)
+        capture("iphone-home")
+        app.terminate()
+
+        openConnectedDrawer(app)
+        let settings = app.buttons["sidebar.settings"]
+        waitForTap(settings)
+        settings.tap()
+        let done = app.buttons["settings.done"]
+        waitForTap(done)
+        capture("iphone-settings")
+        done.tap()
+        waitForTap(settings)
+    }
+
+    @MainActor
+    func testCandidateNewThread() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        executionTimeAllowance = 240
+        let app = XCUIApplication()
+        openConnectedDrawer(app)
+        let new = app.buttons["project.new.p"]
+        waitForTap(new)
+        new.tap()
+        let close = app.buttons["new.close"]
+        waitForTap(close)
+        XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 25))
+        capture("iphone-new")
+        close.tap()
+        let drawer = app.buttons["navigation.drawer"]
+        waitForTap(drawer)
+        drawer.tap()
+        let fork = app.buttons["thread.t2"]
+        waitForTap(fork)
+        fork.tap()
+        let title = app.staticTexts["navigation.title"]
+        wait(for: [expectation(for: NSPredicate(format: "label == '适配深色模式'"), evaluatedWith: title)], timeout: 25)
+        waitForTap(app.textViews["composer.input"])
+        XCTAssertFalse(app.buttons["composer.interrupt"].exists)
+        capture("iphone-empty-thread")
+    }
+
+    @MainActor
+    private func openConnectedDrawer(_ app: XCUIApplication) {
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
+        app.launch()
+        waitForTap(app.textViews["composer.input"])
+        let drawer = app.buttons["navigation.drawer"]
+        waitForTap(drawer)
+        drawer.tap()
+    }
+
+    @MainActor
+    func testCandidateKeyboard() {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+        executionTimeAllowance = 240
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "connected"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launch()
+        let input = app.textViews["composer.input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 120))
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        waitForTap(input)
+        let initial = input.frame.height
+        input.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 30))
+        input.typeText("\na\nb\nc\nd\ne\nf\ng")
+        let expanded = input.frame.height
+        print("M5_INPUT ipad initial=\(initial) expanded=\(expanded) editorBottom=\(input.frame.maxY) keyboardTop=\(keyboard.frame.minY)")
+        capture("ipad-keyboard")
+        XCTAssertGreaterThanOrEqual(initial, 36)
+        XCTAssertLessThan(initial, expanded)
+        XCTAssertEqual(expanded, 132, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY)
     }
 
     @MainActor

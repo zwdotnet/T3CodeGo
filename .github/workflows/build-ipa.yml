@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       candidate_case:
-        description: 候选失败项复验，单任务可选 build、storage、ui 或单个测试方法名
+        description: 候选定点复验，可选 build、storage、ui、单个方法名或 panels（设备打包、手机首页与工作区面板、平板键盘）
         type: string
         default: ''
   pull_request:

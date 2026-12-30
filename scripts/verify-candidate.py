@@ -12,15 +12,24 @@ import sys
 CAPTURES = {
     'iphone': {
         'testChatPreview': ['standard', 'expanded', 'long'],
-        'testCandidatePairingAndOffline': ['home', 'pairing', 'offline'],
-        'testCandidateWorkspace': ['streaming', 'approval', 'question', 'queue-edit', 'models', 'projects',
-                                   'settings', 'new', 'empty-thread'],
+        'testCandidatePairingAndOffline': ['pairing', 'offline'],
+        'testCandidateWorkspace': ['streaming', 'approval', 'question', 'queue-edit', 'models', 'projects'],
+        'testCandidateHomeAndSettings': ['home', 'settings'],
+        'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
         'testChatPreview': ['standard', 'long'],
-        'testCandidateWorkspace': ['streaming', 'approval', 'keyboard'],
+        'testCandidateWorkspace': ['streaming', 'approval'],
+        'testCandidateKeyboard': ['keyboard'],
     },
 }
+
+PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandidateKeyboard'}
+
+
+def capture_methods(lane, focus):
+    return [method for method in CAPTURES[lane]
+            if focus in ('', 'ui', method) or (focus == 'panels' and method in PANELS)]
 
 
 def check_logs(logs):
@@ -65,8 +74,7 @@ def png_orientation(raw):
 
 
 def collect_png(lane, logs, focus):
-    required = {f'{lane}-{scene}' for method, scenes in CAPTURES[lane].items()
-                if focus in ('', 'ui', method) for scene in scenes}
+    required = {f'{lane}-{scene}' for method in capture_methods(lane, focus) for scene in CAPTURES[lane][method]}
     if not required:
         return
     source = logs / 'screenshots'
@@ -101,6 +109,12 @@ def collect_png(lane, logs, focus):
 
 if __name__ == '__main__':
     lane, folder, focus = sys.argv[1:]
+    if folder == '--methods':
+        methods = capture_methods(lane, focus)
+        if not methods:
+            raise SystemExit(f'{lane} 没有匹配的界面用例 {focus}')
+        print(*methods, sep='\n')
+        raise SystemExit(0)
     logs = Path(folder)
     check_logs(logs)
     if lane != 'device':

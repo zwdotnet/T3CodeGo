@@ -10,12 +10,13 @@ esac
 candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
+    if [[ "$lane" == device && "$focus" == panels ]]; then focus=build; fi
     if [[ "${CHAT_ONLY:-false}" == true || "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then
         echo '候选定点验证须单独选择' >&2
         exit 2
     fi
     case "$lane:$focus" in
-        *:|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:test*|ipad:test*) ;;
+        *:|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
         *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
     esac
     if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
@@ -181,6 +182,16 @@ sample_workspace_launch() {
     /usr/bin/sample "$pid" 15 50 -file "$logs/workspace-launch.log"
 }
 
+sample_ui_stall() {
+    # XCTest 报告主循环未响应时才取一次实际进程栈，跳过正常运行的页面。
+    local pid
+    until grep -q 'App event loop idle notification not received' "$logs/T3CodeGoUITests.log" 2>/dev/null; do
+        sleep 3
+    done
+    pid=$(pgrep -nf "/CoreSimulator/Devices/$udid/.*/T3CodeGo[.]app/T3CodeGo( |$)") || return 0
+    /usr/bin/sample "$pid" 5 50 -file "$logs/ui-stall.log"
+}
+
 collect_candidate() {
     if [[ -n "${motion_recorder:-}" ]]; then
         kill -INT "$motion_recorder" 2>/dev/null || true
@@ -208,8 +219,11 @@ if [[ "$candidate" == true ]]; then
     if [[ "${GITHUB_ACTIONS:-}" == true && "$lane" == ipad && "$focus" == testCandidateWorkspace ]]; then
         sample_workspace_launch &
         launch_sampler=$!
+    elif [[ "${GITHUB_ACTIONS:-}" == true && ( "$focus" == panels || "$focus" == testCandidate* ) ]]; then
+        sample_ui_stall &
+        launch_sampler=$!
     fi
-    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
+    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
         suites=(T3CodeGoUITests)
     elif [[ -n "$focus" ]]; then
         suites=(T3CodeGoTests)
@@ -236,11 +250,12 @@ for suite in "${suites[@]}"; do
                         -only-testing:T3CodeGoTests/ComposerInputTests/testNativeMultilineHeightAndTextAfterWidthChange)
         else
             selected="candidate-ui-$lane"
-            selections=(-only-testing:T3CodeGoUITests/T3CodeGoUITests/testChatPreview
-                        -only-testing:T3CodeGoUITests/T3CodeGoUITests/testCandidateWorkspace)
-            if [[ "$lane" == iphone ]]; then
-                selections+=(-only-testing:T3CodeGoUITests/T3CodeGoUITests/testCandidatePairingAndOffline)
-            fi
+            if [[ "$focus" == panels ]]; then selected="candidate-panels-$lane"; fi
+            methods=$(python3 scripts/verify-candidate.py "$lane" --methods "$focus")
+            selections=()
+            while IFS= read -r method; do
+                selections+=(-only-testing:"$suite/$suite/$method")
+            done <<< "$methods"
         fi
     elif [[ "${INTERACTION_ONLY:-false}" == true ]]; then
         selected="interactions"
@@ -262,7 +277,7 @@ for suite in "${suites[@]}"; do
         -default-test-execution-time-allowance 120 ONLY_ACTIVE_ARCH=YES \
         ENABLE_TESTABILITY=YES SWIFT_TREAT_WARNINGS_AS_ERRORS=YES CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
     xcrun xcresulttool get test-results summary --path "$result" > "$logs/$suite.json"
-    python3 - "$logs/$suite.json" "$selected" "$udid" <<'PY'
+    python3 - "$logs/$suite.json" "$selected" "$udid" "${#selections[@]}" <<'PY'
 import json
 from pathlib import Path
 import subprocess
@@ -271,10 +286,10 @@ from textwrap import dedent
 
 summary = json.loads(Path(sys.argv[1]).read_text())
 selection = sys.argv[2]
-expected = 1 if selection.startswith('single-') else {
+expected = int(sys.argv[4]) if selection.startswith(('single-', 'candidate-ui-', 'candidate-panels-')) else {
     'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
     'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3,
-    'candidate-storage': 3, 'candidate-ui-iphone': 3, 'candidate-ui-ipad': 2
+    'candidate-storage': 3
 }[selection]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
@@ -290,7 +305,7 @@ done
 if [[ "$candidate" == true ]]; then
     trap - EXIT
     collect_candidate
-    if [[ ! -d "$logs/screenshots" || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
+    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
 fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then

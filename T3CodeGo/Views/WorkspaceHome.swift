@@ -38,10 +38,10 @@ struct WorkspaceHome: View {
             } else if let host = store.active {
                 if rePair {
                     Text(store.issue?.localizedDescription ?? "授权失效").font(.subheadline)
-                    Button("重新配对", action: pair).buttonStyle(.borderedProminent)
+                    Button("重新配对", action: pair).buttonStyle(.borderedProminent).foregroundColor(theme.background)
                 } else if reconnect {
                     Text(store.issue?.localizedDescription ?? "这台电脑当前离线").font(.subheadline)
-                    Button("重新连接", action: store.refresh).buttonStyle(.borderedProminent)
+                    Button("重新连接", action: store.refresh).buttonStyle(.borderedProminent).foregroundColor(theme.background)
                 } else if projects.isEmpty && store.workspace?.snapshot.projects.isEmpty == true {
                     Text("这台电脑还没有项目").font(.subheadline)
                 } else if split {
@@ -61,6 +61,7 @@ struct WorkspaceHome: View {
                         .padding(.horizontal, 10).frame(minHeight: 30)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
+                .foregroundColor(theme.background)
                 .padding(.top, 16).accessibilityIdentifier("home.pair")
             }
             if store.active == nil || store.loading || store.changingConnection { Spacer(minLength: 12) }
@@ -97,6 +98,7 @@ struct WorkspaceHome: View {
                     Label("新建对话", systemImage: "square.and.pencil").frame(maxWidth: 360, minHeight: 30)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
+                .foregroundColor(theme.background)
                 .accessibilityIdentifier("home.new")
             } else if store.access?.canOperate == false {
                 Label("当前连接只读", systemImage: "lock").font(.footnote)
