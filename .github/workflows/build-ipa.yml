@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       candidate_case:
-        description: 候选定点复验，可选 chat（会话与图片）、chat-ui（打包与会话界面）、build、storage、ui、panels 或单个方法名
+        description: 候选定点复验，可选 chat（会话与图片）、chat-ui（打包与会话界面）、layout（仅消息布局与定位）、build、storage、ui、panels 或单个方法名
         type: string
         default: ''
   pull_request:

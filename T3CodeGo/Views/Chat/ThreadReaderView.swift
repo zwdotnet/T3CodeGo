@@ -389,7 +389,7 @@ struct ThreadReaderView: View {
             }
         case .assistant:
             VStack(alignment: .leading, spacing: 10) {
-                if let files = row.attachments, !files.isEmpty { attachments(files, alignment: .leading) }
+                if let files = row.attachments, !files.isEmpty { attachments(files, alignment: .leading, width: width) }
                 if !row.text.isEmpty {
                     MarkdownRendererView(
                         markdown: row.text, theme: theme, contentWidth: width, isStreaming: row.streaming && !cached,
@@ -417,28 +417,37 @@ struct ThreadReaderView: View {
 
     @ViewBuilder
     private func userMessage(_ text: String, files: [QueuedAttachment], width: CGFloat) -> some View {
-        if !files.isEmpty { attachments(files, alignment: .trailing) }
+        if !files.isEmpty { attachments(files, alignment: .trailing, width: width) }
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             UserMessageBubble(text: text, width: width, theme: theme, linkContext: address.chatLinkContext, onOpenURL: openLink)
         }
     }
 
-    private func attachments(_ files: [QueuedAttachment], alignment: Alignment) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(files) { file in
-                    if file.isImage {
-                        MessageImageThumbnail(workspace: workspace, scope: address, id: file.id, name: file.name,
-                                              mimeType: file.mimeType, theme: theme, onPreview: preview)
-                            .id(address.chatLinkContext.cacheScope + file.id + (mediaReady ? "#online" : "#cache"))
-                    } else {
-                        AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
-                    }
+    @ViewBuilder
+    private func attachments(_ files: [QueuedAttachment], alignment: Alignment, width: CGFloat) -> some View {
+        // 用户图片和气泡共用右边界。多个附件超宽时仍可水平滚动。
+        if alignment == .trailing && files.count == 1 {
+            attachmentRow(files).frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                attachmentRow(files).frame(minWidth: width, alignment: alignment)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func attachmentRow(_ files: [QueuedAttachment]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(files) { file in
+                if file.isImage {
+                    MessageImageThumbnail(workspace: workspace, scope: address, id: file.id, name: file.name,
+                                          mimeType: file.mimeType, theme: theme, onPreview: preview)
+                        .id(address.chatLinkContext.cacheScope + file.id + (mediaReady ? "#online" : "#cache"))
+                } else {
+                    AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
                 }
             }
-            .frame(minWidth: measuredWidth ?? 0, alignment: alignment)
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func preview(_ image: UIImage) {

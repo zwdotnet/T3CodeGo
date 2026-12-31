@@ -155,7 +155,8 @@ struct ProcessGroupView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(theme.textTertiary)
                     }
-                    .padding(.vertical, 8)
+                    // 和步骤使用相同整数行高，展开时只在上方增加完整的步骤行。
+                    .frame(height: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -164,7 +165,7 @@ struct ProcessGroupView: View {
 
                 Rectangle()
                     .fill(theme.divider)
-                    .frame(height: 0.7)
+                    .frame(height: 1)
             }
             .sheet(item: $inspectedEntry) { entry in
                 ProcessStepDetailSheet(entry: entry, theme: theme)
@@ -339,14 +340,23 @@ struct ProcessStepDetailSheet: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(theme.textSecondary)
-            ScrollView(mono ? Axis.Set.horizontal : Axis.Set(), showsIndicators: false) {
-                Text(content)
-                    .font(mono ? .system(size: 12.5, design: .monospaced) : .system(size: 14))
-                    .foregroundColor(theme.textPrimary)
-                    .lineSpacing(3.5)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if mono {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(verbatim: content).font(.system(size: 12.5, design: .monospaced))
+                    }
+                } else {
+                    Text(verbatim: content)
+                        .font(.system(size: 14))
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("chat.step.text")
+                }
             }
+            .foregroundColor(theme.textPrimary)
+            .lineSpacing(3.5)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.codeBlockBackground))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))

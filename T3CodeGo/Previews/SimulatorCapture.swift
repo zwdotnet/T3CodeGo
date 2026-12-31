@@ -139,7 +139,7 @@ enum SimulatorCapture: String {
           "attachments":[{"type":"image","id":"input","name":"山景.png","mimeType":"image/png"}]}},
         {"position":1,"visibility":"local","sourceThreadId":"t","sourceItemId":"think",
          "item":{"id":"think","threadId":"t","runId":"r","type":"reasoning","startedAt":"2026-08-01T07:30:01Z",
-          "status":"completed","text":"保留山脊的轮廓，向两侧延伸天空。方图突出前景和太阳。"}},
+          "status":"completed","text":"保留山脊的轮廓，向两侧延伸天空。\n方图突出前景和太阳。"}},
         {"position":2,"visibility":"local","sourceThreadId":"t","sourceItemId":"tool",
          "item":{"id":"tool","threadId":"t","runId":"r","type":"command_execution","input":"render --panorama",
           "completedAt":"2026-08-01T07:30:06Z","status":"completed"}},

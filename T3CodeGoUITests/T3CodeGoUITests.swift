@@ -279,6 +279,46 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateChatLayout() {
+        executionTimeAllowance = 240
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "conversation"
+        app.launch()
+        let draft = app.buttons["chat.thumbnail.draft"]
+        XCTAssertTrue(draft.waitForExistence(timeout: 90))
+        let list = app.collectionViews["chat.timeline"]
+        let output = app.buttons["chat.thumbnail.output"]
+        let input = app.buttons["chat.thumbnail.input"]
+        waitForTap(output)
+        if pad || !input.isHittable { list.swipeDown() }
+        waitForTap(input)
+        XCTAssertGreaterThan(input.frame.minX, output.frame.maxX)
+        XCTAssertEqual(list.frame.maxX - input.frame.maxX, 18, accuracy: 1)
+        capture(device + "-conversation")
+        let process = app.buttons["chat.process.1:tthink"]
+        waitForTap(process)
+        process.tap()
+        let step = app.buttons["chat.step.__reasoning__"]
+        waitForTap(step)
+        capture(device + "-process")
+        if !pad {
+            step.tap()
+            let done = app.buttons["chat.step.close"]
+            waitForTap(done)
+            let detail = app.descendants(matching: .any)["chat.step.text"].firstMatch
+            XCTAssertTrue(detail.waitForExistence(timeout: 10))
+            XCTAssertGreaterThan(detail.frame.height, 28)
+            XCTAssertTrue(detail.label.contains("前景和太阳。") || (detail.value as? String)?.contains("前景和太阳。") == true)
+            capture("iphone-reasoning-detail")
+            done.tap()
+        }
+    }
+
+    @MainActor
     func testCandidateConversation() {
         executionTimeAllowance = 420
         let pad = UIDevice.current.userInterfaceIdiom == .pad
@@ -291,35 +331,16 @@ final class T3CodeGoUITests: XCTestCase {
         let draft = app.buttons["chat.thumbnail.draft"]
         XCTAssertTrue(draft.waitForExistence(timeout: 90))
         let image = app.buttons["chat.markdown.image"]
-        let list = app.collectionViews["chat.timeline"]
         let output = app.buttons["chat.thumbnail.output"]
         waitForTap(image)
         XCTAssertTrue(app.staticTexts["chat.reply.time"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["chat.process.1:tcheckpoint"].exists)
-        capture(device + "-conversation")
         if !pad {
             image.tap()
             let close = app.buttons["chat.image.close"]
             waitForTap(close)
             capture("iphone-full-image")
             close.tap()
-        }
-        let input = app.buttons["chat.thumbnail.input"]
-        if !input.isHittable { list.swipeDown() }
-        waitForTap(input)
-        waitForTap(output)
-        let process = app.buttons["chat.process.1:tthink"]
-        waitForTap(process)
-        process.tap()
-        let step = app.buttons["chat.step.__reasoning__"]
-        waitForTap(step)
-        capture(device + "-process")
-        if !pad {
-            step.tap()
-            let done = app.buttons["chat.step.close"]
-            waitForTap(done)
-            capture("iphone-reasoning-detail")
-            done.tap()
         }
         let drawer = app.buttons["navigation.drawer"]
         if !pad { waitForTap(drawer); drawer.tap() }

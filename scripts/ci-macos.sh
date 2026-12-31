@@ -14,13 +14,13 @@ if [[ "$candidate" == true ]]; then
         # 包用例已通过，底座或宿主单独修复时只构建设备并采集会话截图。
         if [[ "$lane" == device ]]; then focus=build; else focus=chat; fi
     fi
-    if [[ "$lane" == device && "$focus" == panels ]]; then focus=build; fi
+    if [[ "$lane" == device && ( "$focus" == panels || "$focus" == layout ) ]]; then focus=build; fi
     if [[ "${CHAT_ONLY:-false}" == true || "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then
         echo '候选定点验证须单独选择' >&2
         exit 2
     fi
     case "$lane:$focus" in
-        *:|*:chat|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
+        *:|*:chat|*:layout|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
         *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
     esac
     if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
@@ -230,7 +230,7 @@ if [[ "$candidate" == true ]]; then
         sample_ui_stall &
         launch_sampler=$!
     fi
-    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == chat || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
+    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == layout || "$focus" == chat || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
         suites=(T3CodeGoUITests)
     elif [[ -n "$focus" ]]; then
         suites=(T3CodeGoTests)
@@ -257,7 +257,7 @@ for suite in "${suites[@]}"; do
                         -only-testing:T3CodeGoTests/ComposerInputTests/testNativeMultilineHeightAndTextAfterWidthChange)
         else
             selected="candidate-ui-$lane"
-            if [[ "$focus" == panels || ( "$focus" == chat && "$lane" == ipad ) ]]; then selected="candidate-panels-$lane"; fi
+            if [[ "$focus" == panels || ( "$lane" == ipad && ( "$focus" == chat || "$focus" == layout ) ) ]]; then selected="candidate-panels-$lane"; fi
             methods=$(python3 scripts/verify-candidate.py "$lane" --methods "$focus")
             selections=()
             while IFS= read -r method; do
@@ -312,7 +312,7 @@ done
 if [[ "$candidate" == true ]]; then
     trap - EXIT
     collect_candidate
-    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$focus" == chat && "$lane" == ipad ) || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
+    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$lane" == ipad && ( "$focus" == chat || "$focus" == layout ) ) || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
 fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then
