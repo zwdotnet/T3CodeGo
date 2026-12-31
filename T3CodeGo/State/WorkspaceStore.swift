@@ -87,6 +87,14 @@ final class WorkspaceStore: ObservableObject {
         return workspace.snapshot.projects.first { $0.id == workspace.projectId }
     }
 
+    func markRead(_ listing: ThreadListing, connection: UUID) {
+        guard connection == active?.id, !changingConnection, !suspended, !cachedWindow,
+              window?.threadId == listing.id, thread == listing, workspace?.needsAttention(listing) == true else { return }
+        workspace?.markRead(listing)
+        shellChanged = true
+        writeCheckpoint()
+    }
+
     init(database: LocalCacheDatabase, service: T3Service = T3Service(), delivery: DeliveryStore = DeliveryStore(),
          directory: URL? = nil) {
         self.service = service
@@ -98,15 +106,18 @@ final class WorkspaceStore: ObservableObject {
 
     #if DEBUG && targetEnvironment(simulator)
     private var samples: [ThreadID: LiveUpdate] = [:]
+    private var sampleUploads = 0
 
     func showCapture(_ profile: ConnectionProfile?, update: LiveUpdate?, models: ModelCatalog? = nil,
-                     alternate: LiveUpdate? = nil) {
+                     alternatives: [LiveUpdate] = []) {
         restored = true
         catalog = models
         started = true
         guard let profile, let update, let timeline = update.timeline else { return }
         samples[timeline.threadId] = update
-        if let alternate, let second = alternate.timeline { samples[second.threadId] = alternate }
+        for alternate in alternatives {
+            if let other = alternate.timeline { samples[other.threadId] = alternate }
+        }
         directory = ConnectionDirectory(profiles: [profile], selected: profile.id)
         workspace = CachedWorkspace(snapshot: update.shell, projectId: timeline.projectId, threadId: timeline.threadId)
         let isolated = EnvironmentSession(profile: profile, vault: vault, service: service)
@@ -407,7 +418,8 @@ final class WorkspaceStore: ObservableObject {
             try check(request)
             access = networkWasDown ? nil : result.access
             offline = networkWasDown
-            let fresh = CachedWorkspace(snapshot: result.snapshot, projectId: workspace?.projectId, threadId: workspace?.threadId)
+            let fresh = CachedWorkspace(snapshot: result.snapshot, projectId: workspace?.projectId,
+                                        threadId: workspace?.threadId, previous: workspace)
             if fresh.threadId != window?.threadId || fresh.projectId != window?.projectId {
                 window = nil
                 cachedWindow = false
@@ -458,7 +470,8 @@ final class WorkspaceStore: ObservableObject {
         if let target = update.openingThreadId {
             guard target == previous.threadId else { return }
             if previous.snapshot.snapshotSequence != update.shell.snapshotSequence {
-                workspace = CachedWorkspace(snapshot: update.shell, projectId: previous.projectId, threadId: target)
+                workspace = CachedWorkspace(snapshot: update.shell, projectId: previous.projectId,
+                                            threadId: target, previous: previous)
                 shellChanged = true
             }
             if update.phase == .reconnecting {
@@ -492,7 +505,7 @@ final class WorkspaceStore: ObservableObject {
         }
         if previous.snapshot != update.shell || previous.threadId != update.timeline?.threadId {
             workspace = CachedWorkspace(snapshot: update.shell, projectId: previous.projectId,
-                                        threadId: update.timeline?.threadId)
+                                        threadId: update.timeline?.threadId, previous: previous)
             shellChanged = true
         }
         let changedBoundary = changedWindow || window?.historyCursor != update.timeline?.historyCursor
@@ -666,13 +679,21 @@ extension WorkspaceStore {
         guard let listing = fresh.thread(command.threadId), !listing.isSubagent, listing.projectId == command.projectId else {
             throw T3Error.threadUnavailable
         }
-        let next = CachedWorkspace(snapshot: fresh, projectId: command.projectId, threadId: command.threadId)
+        let next = CachedWorkspace(snapshot: fresh, projectId: command.projectId, threadId: command.threadId,
+                                   previous: workspace)
         load(refreshShell: false, selection: next)
     }
 
     func upload(_ file: URL, info: AttachmentUpload, in scope: DeliveryScope, question: Bool) async throws -> MessageDispatch.Attachment {
         guard let live, canCreateThread, active?.id == scope.connectionId,
               active?.environmentId == scope.environmentId else { throw T3Error.operateDenied }
+        #if DEBUG && targetEnvironment(simulator)
+        if session == nil, samples[scope.threadId] != nil, SimulatorCapture.requested == .attention {
+            guard UIImage(contentsOfFile: file.path) != nil, info.type == .image else { throw T3Error.attachmentUnsupported }
+            sampleUploads += 1
+            return SimulatorCapture.photoReceipt(info, number: sampleUploads)
+        }
+        #endif
         let request = generation
         let result = try await live.upload(file, info: info, forQuestion: question)
         try check(request)
@@ -724,7 +745,7 @@ extension WorkspaceStore {
         let bytes: Data
         #if DEBUG && targetEnvironment(simulator)
         if session == nil, samples[scope.threadId] != nil,
-           SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media {
+           SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media || SimulatorCapture.requested == .attention {
             bytes = try SimulatorCapture.image(source)
         } else {
             bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)

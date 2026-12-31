@@ -194,6 +194,7 @@ struct ConversationComposer: View {
             Menu {
                 if let limits = workspace.access?.uploads, workspace.canCreateThread, !transfer.blocked {
                     AttachmentActions(transfer: transfer, limits: limits)
+                        .disabled(store.draft.attachments.count >= UploadLimits.attachmentCount)
                 }
                 if compact {
                     Button { page = .execution } label: { Label("权限与模式", systemImage: "shield") }

@@ -195,7 +195,11 @@ struct ThreadReaderView: View {
         var first = index
         while first > 0 {
             let previous = window.rows[first - 1]
-            if previous.isHiddenInChat { first -= 1; continue }
+            if previous.isHiddenInChat || (previous.kind == .user && !previous.isInherited && previous.messageId != nil &&
+                interactions.queue.contains(where: { $0.messageId == previous.messageId })) {
+                first -= 1
+                continue
+            }
             guard previous.isProcessStep, previous.runId == row.runId else { break }
             first -= 1
         }
@@ -237,7 +241,7 @@ struct ThreadReaderView: View {
         style.combine(theme.typography.oledDarkWeightStepDown)
         style.combine(fileAccessDenied)
         var visibleRequests = Set<String>()
-        var visibleMessages = Set<MessageID>()
+        var queuedRows: [MessageID: ReadingItem] = [:]
         if window.hasMore && !cached {
             var signature = style
             signature.combine(window.historyCursor)
@@ -249,8 +253,20 @@ struct ThreadReaderView: View {
                                                 contentSignature: signature.finalize(), estimatedHeight: 44,
                                                 topSpacing: 4, makeView: { AnyView(earlierControl) }))
         }
-        // 检查点仍参与历史游标和快照合并，仅在聊天展示时跳过。
-        let rows = window.rows.contains(where: \.isHiddenInChat) ? window.rows.filter { !$0.isHiddenInChat } : window.rows
+        // 排队消息先从正文中取出，避免把同一轮的执行步骤切成两组。缓存和历史游标沿用原始顺序。
+        let queuedIDs = Set(interactions.queue.compactMap(\.messageId))
+        let rows: [ReadingItem]
+        if queuedIDs.isEmpty && !window.rows.contains(where: \.isHiddenInChat) {
+            rows = window.rows
+        } else {
+            rows = window.rows.filter { row in
+                if row.kind == .user, !row.isInherited, let id = row.messageId, queuedIDs.contains(id) {
+                    queuedRows[id] = row
+                    return false
+                }
+                return !row.isHiddenInChat
+            }
+        }
         let running = runningSince
         let activeID = window.activeRunId?.rawValue
         let currentUser = window.runUserMessageId.flatMap { userID in
@@ -292,15 +308,16 @@ struct ThreadReaderView: View {
             } else {
                 let entry = signatureCache.entry(for: row)
                 signature.combine(entry.digest)
+                let showActions = window.finalReplyIDs.contains(row.id)
+                signature.combine(showActions)
                 if let id = row.requestId { visibleRequests.insert(id) }
-                if row.kind == .user, let id = row.messageId { visibleMessages.insert(id) }
                 if row.kind == .user || row.requestId != nil { signature.combine(window.interactionRevision) }
                 signature.combine(cached && row.streaming)
                 if entry.containsMedia { signature.combine(mediaReady) }
                 let followsProcess = start > 0 && rows[start - 1].isProcessStep
                 result.append(ChatListRowDescriptor(id: "body-" + row.id, contentSignature: signature.finalize(),
-                                                    estimatedHeight: entry.height, topSpacing: followsProcess ? 10 : 22) {
-                    AnyView(content(row, width: width))
+                                                    estimatedHeight: entry.height + (showActions ? 28 : 0), topSpacing: followsProcess ? 10 : 22) {
+                    AnyView(content(row, width: width, showActions: showActions))
                 })
             }
         }
@@ -319,17 +336,22 @@ struct ThreadReaderView: View {
                 }.padding(.top, 2))
             })
         }
-        // 有些提供方仅在运行投影上返回队列和审批，正文首窗里还没有相应行。
-        for item in interactions.queue where item.messageId.map({ !visibleMessages.contains($0) }) ?? true {
+        // 队列按服务端位置排在执行状态下方。部分投影先到时，沿用正文行的附件与文本。
+        for item in interactions.queue {
+            let row = item.messageId.flatMap { queuedRows[$0] }
+            let text = item.text ?? row?.text ?? "正在核对排队消息…"
+            let files = item.attachments.isEmpty ? row?.attachments ?? [] : item.attachments
             var signature = style
-            signature.combine(item.text)
-            signature.combine(item.position)
+            signature.combine(item)
+            signature.combine(text)
+            signature.combine(files)
             signature.combine(mediaReady)
             signature.combine(window.interactionRevision)
-            result.append(ChatListRowDescriptor(id: "queued-" + item.id.rawValue, contentSignature: signature.finalize(),
-                                                estimatedHeight: 110, topSpacing: 16) {
+            let id = row.map { "body-" + $0.id } ?? "queued-" + item.id.rawValue
+            result.append(ChatListRowDescriptor(id: id, contentSignature: signature.finalize(),
+                                                estimatedHeight: files.isEmpty ? 110 : 214, topSpacing: 16) {
                 AnyView(VStack(alignment: .trailing, spacing: 6) {
-                    userMessage(item.text ?? "正在核对排队消息…", files: item.attachments, width: width)
+                    userMessage(text, files: files, width: width)
                     InlineQueue(store: interactions, item: item, open: openQueue, theme: theme)
                 })
             })
@@ -362,18 +384,23 @@ struct ThreadReaderView: View {
         let end = steps.last?.completedAt.flatMap(SharedDateFormatters.parseISO8601)
         let duration = start.flatMap { beginning in end.map { $0.timeIntervalSince(beginning) } }
         let images = toolImages(steps)
-        let interrupted = steps.contains { $0.status == "interrupted" || $0.status == "cancelled" }
+        // 命令退出码仅影响展开后的单步。折叠标题由任务自己的终态决定。
+        let issue = steps.last?.runIssue
         return VStack(alignment: .leading, spacing: 8) {
             ProcessGroupView(
                 reasoning: reasoning, toolCalls: tools, isStreaming: status != nil,
                 startedAt: runningSince, durationSeconds: duration, runningStatus: status ?? "正在思考",
-                interrupted: interrupted, identifier: "chat.process." + id, isExpanded: expanded, theme: theme,
+                interrupted: issue == .interrupted, failed: issue == .failed,
+                identifier: "chat.process." + id, isExpanded: expanded, theme: theme,
                 onToggleExpand: {
                     handle.preserveAnchorOnNextResize()
                     if expanded { expandedGroups.remove(id) }
                     else { expandedGroups.insert(id) }
                 }, onInspectEntry: { sheet = .step($0) }
             )
+            if fileAccessDenied && steps.contains(where: { $0.viewedImagePath != nil }) {
+                ImageAccessButton(theme: theme, pair: pairAgain)
+            }
             if !images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -399,6 +426,7 @@ struct ThreadReaderView: View {
         let scope = address.chatLinkContext.cacheScope
         for step in steps {
             if let path = step.viewedImagePath {
+                guard !fileAccessDenied else { continue }
                 images.append(GalleryImage(reference: path, cacheScope: scope) { [workspace, address] in
                     try await workspace.imageData(source: .file(path), in: address)
                 })
@@ -414,14 +442,11 @@ struct ThreadReaderView: View {
     }
 
     @ViewBuilder
-    private func content(_ row: ReadingItem, width: CGFloat) -> some View {
+    private func content(_ row: ReadingItem, width: CGFloat, showActions: Bool) -> some View {
         switch row.kind {
         case .user:
             VStack(alignment: .trailing, spacing: 6) {
                 userMessage(row.text, files: row.attachments ?? [], width: width)
-                if let id = row.messageId, let item = interactions.queue.first(where: { $0.messageId == id }) {
-                    InlineQueue(store: interactions, item: item, open: openQueue, theme: theme)
-                }
             }
         case .assistant:
             VStack(alignment: .leading, spacing: 10) {
@@ -441,7 +466,7 @@ struct ThreadReaderView: View {
                     .equatable()
                     .environment(\.openURL, OpenURLAction { url in openLink(url); return .handled })
                 }
-                if !row.streaming {
+                if showActions {
                     MessageActions(text: row.text, timestamp: row.timestamp, theme: theme,
                                    select: { sheet = .select($0) }, share: { sheet = .share(row.text) })
                 }
@@ -645,7 +670,7 @@ private final class CompletedMessageSignatureCache: ObservableObject {
         let lines = max(1, item.text.count / (item.kind == .user ? 20 : 24) + 1)
         let newlines = item.text.utf8.reduce(0) { $1 == 10 ? $0 + 1 : $0 }
         let textHeight = CGFloat(lines) * 23 + CGFloat(newlines) * 12
-        let height = max(44, textHeight + (files ? 104 : 0) + (item.streaming ? 0 : 28))
+        let height = max(44, textHeight + (files ? 104 : 0) + (item.kind != .assistant && !item.streaming ? 28 : 0))
         let entry = Entry(item: item, digest: signature.finalize(), height: height, containsMedia: media)
         if !item.streaming {
             if entries.count >= 450 { clear() }
@@ -692,6 +717,7 @@ private extension ReadingItem {
         signature.combine(text)
         signature.combine(kind.rawValue)
         signature.combine(status)
+        signature.combine(runIssue)
         signature.combine(decision)
         signature.combine(activityType)
         signature.combine(exitCode)

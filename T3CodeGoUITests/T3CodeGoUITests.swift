@@ -279,6 +279,113 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateAttention() {
+        executionTimeAllowance = 480
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "attention"
+        app.launch()
+        let times = app.staticTexts.matching(identifier: "chat.reply.time")
+        XCTAssertTrue(times.firstMatch.waitForExistence(timeout: 90))
+        XCTAssertEqual(times.count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "chat.reply.copy").count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "chat.reply.select").count, 1)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == '分享回复'")).count, 1)
+        let images = app.buttons.matching(identifier: "chat.tool.image")
+        waitForTap(images.element(boundBy: 1))
+        if pad {
+            let running = app.buttons["attention.thread.t2"]
+            let finished = app.buttons["attention.thread.book"]
+            waitForTap(finished)
+            waitForRemoval(app.buttons["attention.thread.t"])
+            XCTAssertLessThan(running.frame.minY, finished.frame.minY)
+            capture("ipad-attention")
+            finished.tap()
+            waitForRemoval(finished)
+            waitForTap(app.buttons["thread.book"])
+            XCTAssertEqual(app.staticTexts["navigation.title"].label, "校对画册目录")
+            capture("ipad-read")
+            running.tap()
+            waitForRemoval(app.buttons["sidebar.attention"])
+            let process = app.buttons["chat.process.2:t2first"]
+            let sendNow = app.buttons["inline.sendNow.next"]
+            waitForTap(sendNow)
+            waitForTap(app.buttons["chat.thumbnail.input"])
+            XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.process.'")).count, 1)
+            XCTAssertTrue(process.label.contains("正在执行"))
+            XCTAssertLessThan(process.frame.maxY, sendNow.frame.minY)
+            XCTAssertEqual(times.count, 0)
+            XCTAssertFalse(app.buttons["chat.reply.copy"].exists)
+            capture("ipad-running")
+            app.buttons["interactions.queue"].tap()
+            waitForTap(app.buttons["queue.sendNow.next"])
+            waitForTap(app.buttons["queue.edit.next"])
+            waitForTap(app.buttons["queue.cancel.next"])
+            capture("ipad-send-now")
+        } else {
+            capture("iphone-stages")
+            app.buttons["navigation.drawer"].tap()
+            let section = app.buttons["sidebar.attention"]
+            waitForTap(section)
+            capture("iphone-attention")
+            section.tap()
+            waitForRemoval(app.buttons["attention.thread.book"])
+            let current = app.buttons["thread.t"]
+            waitForTap(current)
+            current.tap()
+            let more = app.buttons["composer.more"]
+            waitForTap(more)
+            more.tap()
+            let photos = app.descendants(matching: .any).matching(
+                NSPredicate(format: "identifier == 'composer.photos' OR label == '选择图片'")
+            ).firstMatch
+            waitForTap(photos)
+            photos.tap()
+            selectTwoPhotos(in: app)
+            let first = app.buttons["chat.thumbnail.picked-1"]
+            let second = app.buttons["chat.thumbnail.picked-2"]
+            waitForTap(second)
+            XCTAssertLessThan(first.frame.minX, second.frame.minX)
+            waitForTap(app.buttons["composer.send"])
+            capture("iphone-photos")
+        }
+    }
+
+    @MainActor
+    private func selectTwoPhotos(in app: XCUIApplication) {
+        let add = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Add' OR label BEGINSWITH '添加'")).firstMatch
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 35) || add.exists)
+        // PHPicker 在不同系统上把网格元素暴露为图片或单元格。
+        var tiles: [XCUIElement] = []
+        let maximumWidth = app.frame.width / 2
+        for query in [app.scrollViews.images, app.collectionViews.cells, app.images, app.scrollViews.otherElements] {
+            for tile in query.allElementsBoundByIndex.prefix(16) {
+                let frame = tile.frame
+                guard frame.width > 60, frame.width < maximumWidth,
+                      abs(frame.height - frame.width) < 8, !tiles.contains(where: { $0.frame.intersects(frame) }),
+                      tile.isHittable else { continue }
+                tiles.append(tile)
+                if tiles.count == 2 { break }
+            }
+            if tiles.count == 2 { break }
+            tiles.removeAll()
+        }
+        guard tiles.count == 2 else {
+            capture("iphone-picker-unavailable")
+            XCTFail("系统照片网格中找不到两张可选图片")
+            return
+        }
+        tiles[0].tap()
+        tiles[1].tap()
+        waitForTap(add)
+        capture("iphone-picker")
+        add.tap()
+    }
+
+    @MainActor
     func testCandidateMedia() {
         executionTimeAllowance = 300
         let pad = UIDevice.current.userInterfaceIdiom == .pad

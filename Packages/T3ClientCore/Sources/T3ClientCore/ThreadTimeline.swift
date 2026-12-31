@@ -41,12 +41,15 @@ public struct ThreadTimeline: Sendable {
     public var historyCursor: String? { boundaries.cursor }
     public var pendingRequestCount: Int { requests.values.filter { $0.status == "pending" }.count }
     public var queuedMessages: [QueuedMessage] {
-        runs.values.filter { $0.status == "queued" }.sorted { left, right in
+        let queued = runs.values.filter { $0.status == "queued" }
+        guard !queued.isEmpty else { return [] }
+        let active = activeRunId
+        return queued.sorted { left, right in
             let a = left.queuePosition.flatMap(UInt64.init(exactly:)) ?? left.ordinal
             let b = right.queuePosition.flatMap(UInt64.init(exactly:)) ?? right.ordinal
             return (a, left.ordinal, left.id.rawValue) < (b, right.ordinal, right.id.rawValue)
         }.map { run in
-            QueuedMessage(run: run, message: run.userMessageId.flatMap { queuedUsers[$0] })
+            QueuedMessage(run: run, message: run.userMessageId.flatMap { queuedUsers[$0] }, activeRunId: active)
         }
     }
 
@@ -76,6 +79,11 @@ public struct ThreadTimeline: Sendable {
         return run.id
     }
     public var runStartedAt: String? { currentRun?.start }
+
+    public var finalReplyIDs: Set<String> {
+        let unfinished = runs.values.lazy.filter { $0.status != "completed" }.map { $0.id.rawValue }
+        return ReadingItem.finalReplyIDs(in: rows, unfinishedRuns: Set(unfinished), running: activeRunId != nil)
+    }
 
     public func controls(in shell: ShellSnapshot) -> ThreadControls {
         guard let thread = shell.threads.first(where: { $0.id == threadId && $0.projectId == projectId }) else {
@@ -217,13 +225,7 @@ public struct ThreadTimeline: Sendable {
             upsert(row)
         case .run(let run):
             guard run.threadId == threadId else { throw T3Error.threadMismatch }
-            runs[run.id.rawValue] = run
-            if let end = run.completedAt {
-                for index in rows.indices where rows[index].local == true && rows[index].runId == run.id.rawValue &&
-                    rows[index].kind == .assistant && rows[index].completedAt == nil && rows[index].updatedAt == nil {
-                    rows[index].completedAt = end
-                }
-            }
+            updateRun(run)
             if run.status != "queued", let id = run.userMessageId { queuedUsers[id] = nil }
             if run.status == "rolled_back" || run.status == "cancelled" { rows = rows.filter(isVisible) }
         case .request(let request):
@@ -242,6 +244,14 @@ public struct ThreadTimeline: Sendable {
         }
     }
 
+    private mutating func updateRun(_ run: ThreadRun) {
+        let previous = runs.updateValue(run, forKey: run.id.rawValue)
+        guard previous?.issue != run.issue || previous?.completedAt != run.completedAt else { return }
+        for index in rows.indices where rows[index].local == true && rows[index].runId == run.id.rawValue {
+            rows[index] = decorated(rows[index])
+        }
+    }
+
     private func isVisible(_ row: ReadingItem) -> Bool {
         guard row.local == true, let id = row.runId, let run = runs[id] else { return true }
         if run.status == "rolled_back" { return false }
@@ -254,6 +264,7 @@ public struct ThreadTimeline: Sendable {
     private func decorated(_ row: ReadingItem) -> ReadingItem {
         guard row.local == true else { return row }
         var result = row
+        if let id = row.runId, let run = runs[id] { result.runIssue = run.issue }
         if row.kind == .assistant, !row.streaming, row.completedAt == nil, row.updatedAt == nil,
            let id = row.runId { result.completedAt = runs[id]?.completedAt }
         if let id = row.requestId, let request = requests[id] {
@@ -365,7 +376,7 @@ extension ThreadTimeline {
         switch target {
         case .queue(let id):
             guard let run = fresh.runs[id.rawValue] else { return }
-            runs[id.rawValue] = run
+            updateRun(run)
             if let messageId = run.userMessageId {
                 let message = fresh.queuedUsers[messageId]
                 queuedUsers[messageId] = message

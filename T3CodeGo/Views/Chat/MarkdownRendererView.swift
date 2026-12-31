@@ -785,12 +785,7 @@ struct MarkdownRendererView: View, Equatable {
             let resolvedURL = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
             VStack(alignment: .leading, spacing: 6) {
                 if let onPairForFiles, case .file = try? ChatImageSource(resolvedURL) {
-                    Button(action: onPairForFiles) {
-                        Label("重新配对以读取电脑图片", systemImage: "lock")
-                            .font(.subheadline).frame(maxWidth: .infinity, minHeight: 56)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(theme.surfaceElevated))
-                    }
-                    .buttonStyle(.plain)
+                    ImageAccessButton(theme: theme, pair: onPairForFiles)
                 } else if let loader = onLoadImageData {
                     AuthenticatedRemoteImageView(
                         urlString: resolvedURL,

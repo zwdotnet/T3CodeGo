@@ -14,6 +14,20 @@ extension DeliveryScope {
     }
 }
 
+struct ImageAccessButton: View {
+    let theme: AppTheme
+    let pair: () -> Void
+
+    var body: some View {
+        Button(action: pair) {
+            Label("重新配对以读取电脑图片", systemImage: "lock")
+                .font(.subheadline).frame(maxWidth: .infinity, minHeight: 56)
+                .background(RoundedRectangle(cornerRadius: 14).fill(theme.surfaceElevated))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 @MainActor
 struct MessageImageThumbnail: View {
     let workspace: WorkspaceStore
@@ -48,87 +62,123 @@ final class AttachmentTransferStore: ObservableObject {
         case file(URL)
     }
     @Published var picker: Picker?
+    @Published private(set) var loadingPhotos = 0
     @Published private(set) var uploading = false
     @Published private(set) var error: String?
-    private(set) var source: Source?
+    @Published private(set) var pending: [Source] = []
+    private(set) var selection = UUID()
     private var operation: Task<Void, Never>?
-    private var selection = UUID()
-    var blocked: Bool { uploading || source != nil }
+    private var missingPhotos = 0
+    private(set) var total = 0
+    var blocked: Bool { loadingPhotos > 0 || uploading || !pending.isEmpty }
 
     func pick(_ choice: Picker) {
+        guard !blocked else { return }
         if choice == .camera, [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video)) {
             error = "请在系统设置中允许访问相机。"
             return
         }
+        selection = UUID()
         error = nil
         picker = choice
+    }
+
+    func beginLoading(_ count: Int, selection token: UUID) {
+        guard token == selection else { return }
+        loadingPhotos = count
     }
 
     func reset() {
         selection = UUID()
         operation?.cancel()
         operation = nil
-        source = nil
+        pending = []
+        loadingPhotos = 0
+        missingPhotos = 0
+        total = 0
         error = nil
         uploading = false
     }
 
-    func start(_ content: Source, workspace: WorkspaceStore, scope: DeliveryScope, question: Bool,
+    func start(_ files: [Source], workspace: WorkspaceStore, scope: DeliveryScope, question: Bool,
                existing: [MessageDispatch.Attachment], received: @escaping (MessageDispatch.Attachment) -> Void) {
         guard !uploading else { return }
-        source = content
-        uploading = true
+        if pending.isEmpty {
+            missingPhotos = max(0, loadingPhotos - files.count)
+            total = files.count
+        }
+        loadingPhotos = 0
+        pending = files
         error = nil
+        uploading = true
         let token = selection
         operation = Task { [weak self] in
-            var temporary: URL?
+            guard let self else { return }
             defer {
-                if let temporary { try? FileManager.default.removeItem(at: temporary) }
-                if self?.selection == token { self?.uploading = false }
+                if selection == token {
+                    uploading = false
+                    operation = nil
+                }
             }
+            // 沿用 HermesGo 的顺序上传。每张成功后立即写入原草稿，重试从失败项继续。
+            var attached = existing
             do {
-                let file: URL
-                let info: AttachmentUpload
-                switch content {
-                case .image(let image):
-                    guard let bytes = await ImagePreparer.prepareJPEGData(from: image, compress: true) else {
-                        throw T3Error.attachmentUnsupported
-                    }
+                while let next = pending.first {
                     try Task.checkCancellation()
-                    file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
-                    temporary = file
-                    try bytes.write(to: file, options: [.atomic, .completeFileProtection])
-                    info = AttachmentUpload(type: .image, name: "照片-\(UUID().uuidString.prefix(6)).jpg",
-                                            mimeType: "image/jpeg", sizeBytes: UInt64(bytes.count))
-                case .file(let url):
-                    file = url
-                    let fields = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
-                    guard fields.isRegularFile == true, let size = fields.fileSize, size > 0 else {
-                        throw T3Error.attachmentUnsupported
-                    }
-                    let mime = fields.contentType?.preferredMIMEType ?? "application/octet-stream"
-                    let image = UploadLimits.imageTypes.contains(mime) && size <= Int(UploadLimits.imageBytes)
-                    info = AttachmentUpload(type: image ? .image : .file, name: url.lastPathComponent,
-                                            mimeType: mime, sizeBytes: UInt64(size))
+                    let item = try await upload(next, workspace: workspace, scope: scope, question: question, existing: attached)
+                    guard selection == token, !Task.isCancelled else { return }
+                    pending.removeFirst()
+                    attached.append(item)
+                    received(item)
                 }
-                try Task.checkCancellation()
-                guard let limits = workspace.access?.uploads, !question || limits.questions else { throw T3Error.operateDenied }
-                try limits.validate(info, with: existing)
-                let reference = try await workspace.upload(file, info: info, in: scope, question: question)
-                guard self?.selection == token, !Task.isCancelled else { return }
-                if reference.type == .image {
-                    let key = DiskImageCache.cacheKey(for: scope.attachmentCacheScope + "|attachment:" + reference.id)
-                    if let data = try? Data(contentsOf: file, options: .mappedIfSafe) {
-                        DiskImageCache.shared.storeData(data, forKey: key)
-                    }
-                }
-                self?.source = nil
-                received(reference)
-            } catch {
-                guard self?.selection == token else { return }
-                self?.error = (error as? T3Error)?.localizedDescription ?? "上传失败，请检查文件和连接。"
+                if missingPhotos > 0 { error = "有 \(missingPhotos) 张图片无法读取，请重新选择。" }
+            } catch let failure {
+                guard selection == token, !Task.isCancelled else { return }
+                error = (failure as? T3Error)?.localizedDescription ?? "上传失败，请检查文件和连接。"
             }
         }
+    }
+
+    private func upload(_ content: Source, workspace: WorkspaceStore, scope: DeliveryScope, question: Bool,
+                        existing: [MessageDispatch.Attachment]) async throws -> MessageDispatch.Attachment {
+        var temporary: URL?
+        defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+        let file: URL
+        let info: AttachmentUpload
+        switch content {
+        case .image(let image):
+            guard let bytes = await ImagePreparer.prepareJPEGData(from: image, compress: true) else {
+                throw T3Error.attachmentUnsupported
+            }
+            try Task.checkCancellation()
+            file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+            temporary = file
+            try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+            info = AttachmentUpload(type: .image, name: "照片-\(UUID().uuidString.prefix(6)).jpg",
+                                    mimeType: "image/jpeg", sizeBytes: UInt64(bytes.count))
+        case .file(let url):
+            file = url
+            let fields = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
+            guard fields.isRegularFile == true, let size = fields.fileSize, size > 0 else {
+                throw T3Error.attachmentUnsupported
+            }
+            let mime = fields.contentType?.preferredMIMEType ?? "application/octet-stream"
+            let image = UploadLimits.imageTypes.contains(mime) && size <= Int(UploadLimits.imageBytes)
+            info = AttachmentUpload(type: image ? .image : .file, name: url.lastPathComponent,
+                                    mimeType: mime, sizeBytes: UInt64(size))
+        }
+        try Task.checkCancellation()
+        guard let limits = workspace.access?.uploads, !question || limits.questions else { throw T3Error.operateDenied }
+        try limits.validate(info, with: existing)
+        let reference = try await workspace.upload(file, info: info, in: scope, question: question)
+        try Task.checkCancellation()
+        if reference.type == .image {
+            let key = DiskImageCache.cacheKey(for: scope.attachmentCacheScope + "|attachment:" + reference.id)
+            if let data = try? Data(contentsOf: file, options: .mappedIfSafe) {
+                DiskImageCache.shared.storeData(data, forKey: key)
+            }
+        }
+        return reference
     }
 }
 
@@ -143,6 +193,7 @@ struct AttachmentActions: View {
                 Button { transfer.pick(.camera) } label: { Label("拍照", systemImage: "camera") }
             }
             Button { transfer.pick(.photos) } label: { Label("选择图片", systemImage: "photo.on.rectangle") }
+                .accessibilityIdentifier("composer.photos")
         }
         if limits.files != nil {
             Button { transfer.pick(.file) } label: { Label("选择文件", systemImage: "doc") }
@@ -166,7 +217,7 @@ struct AttachmentTray: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            if !files.isEmpty || transfer.source != nil {
+            if !files.isEmpty || !transfer.pending.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(files) { item in
@@ -194,34 +245,41 @@ struct AttachmentTray: View {
                                 .padding(.leading, 9).background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
                             }
                         }
-                        if case .image(let image) = transfer.source {
-                            Button {
-                                if transfer.error != nil { upload(.image(image)) }
-                            } label: {
+                        ForEach(Array(transfer.pending.enumerated()), id: \.offset) { index, source in
+                            if case .image(let image) = source {
                                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
                                     .frame(width: 64, height: 64)
                                     .overlay(Color.black.opacity(0.45))
                                     .overlay(Group {
-                                        if transfer.uploading { ProgressView().tint(.white) }
-                                        else { Image(systemName: "arrow.clockwise").foregroundColor(.white) }
+                                        if index == 0 {
+                                            if transfer.uploading { ProgressView().tint(.white) }
+                                            else { Button(action: retry) { Image(systemName: "arrow.clockwise") }.foregroundColor(.white) }
+                                        }
                                     })
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }.disabled(transfer.uploading)
+                            }
                         }
                     }
                 }
             }
-            if transfer.uploading || transfer.error != nil {
+            if transfer.blocked || transfer.error != nil {
                 HStack {
-                    if transfer.uploading {
+                    if transfer.loadingPhotos > 0 {
                         ProgressView().scaleEffect(0.7)
-                        Text("正在上传…")
+                        Text("正在读取 \(transfer.loadingPhotos) 张图片…")
+                    } else if transfer.uploading {
+                        ProgressView().scaleEffect(0.7)
+                        let current = min(transfer.total, transfer.total - transfer.pending.count + 1)
+                        Text(transfer.total > 1 ? "正在上传 \(current) / \(transfer.total)" : "正在上传…")
                     } else if let error = transfer.error {
                         Text(error).foregroundColor(.orange)
-                        if let source = transfer.source { Button("重试") { upload(source) } }
+                        if !transfer.pending.isEmpty { Button("重试", action: retry) }
                     }
                     Spacer(minLength: 2)
-                    Button(transfer.uploading ? "取消" : "移除", action: transfer.reset)
+                    if transfer.error != nil && transfer.pending.count > 1 {
+                        Button("跳过") { upload(Array(transfer.pending.dropFirst())) }
+                    }
+                    Button(transfer.error == nil ? "取消" : "移除", action: transfer.reset)
                 }
                 .font(.footnote).frame(minHeight: 38)
             }
@@ -234,13 +292,17 @@ struct AttachmentTray: View {
             if previewImage == nil { transfer.reset() }
         }
         .sheet(item: $transfer.picker) { choice in
+            let token = transfer.selection
             switch choice {
-            case .camera: CameraPicker { photo in upload(.image(photo)) }
+            case .camera: CameraPicker { photo in upload([.image(photo)]) }
             case .photos:
-                MultiPhotoPicker(maxSelection: 1) { images in
-                    if let photo = images.first { upload(.image(photo)) }
+                MultiPhotoPicker(maxSelection: min(4, UploadLimits.attachmentCount - files.count), onLoading: { count in
+                    transfer.beginLoading(count, selection: token)
+                }) { images in
+                    guard transfer.selection == token else { return }
+                    upload(images.map(AttachmentTransferStore.Source.image))
                 }
-            case .file: DocumentPicker { url in upload(.file(url)) }
+            case .file: DocumentPicker { url in upload([.file(url)]) }
             }
         }
     }
@@ -255,9 +317,11 @@ struct AttachmentTray: View {
         previewImage = PreviewImagePayload(pages: pages, index: index, image: image)
     }
 
-    private func upload(_ source: AttachmentTransferStore.Source) {
+    private func retry() { upload(transfer.pending) }
+
+    private func upload(_ sources: [AttachmentTransferStore.Source]) {
         guard visible else { return }
-        transfer.start(source, workspace: workspace, scope: scope, question: question, existing: files, received: append)
+        transfer.start(sources, workspace: workspace, scope: scope, question: question, existing: files, received: append)
     }
 }
 

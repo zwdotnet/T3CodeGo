@@ -47,6 +47,7 @@ struct ProcessGroupView: View {
     var durationSeconds: Double? = nil
     var runningStatus = "正在思考"
     var interrupted = false
+    var failed = false
     var identifier: String = "process_group_toggle"
     let isExpanded: Bool
     let theme: AppTheme
@@ -93,7 +94,7 @@ struct ProcessGroupView: View {
     private var completedSummaryText: String {
         let count = entries.count
         if interrupted { return "已中断，共\(count)步" }
-        if toolCalls.contains(where: { $0.status == .failed }) { return "执行失败，共\(count)步" }
+        if failed { return "执行失败，共\(count)步" }
         let effectiveDuration: Double? = {
             if let d = durationSeconds, d >= 0.5 { return d }
             if totalDurationSeconds >= 0.5 { return totalDurationSeconds }
@@ -147,7 +148,7 @@ struct ProcessGroupView: View {
                             Text(completedSummaryText)
                                 .font(theme.font(13.5, scalable: false))
                                 .monospacedDigit()
-                                .foregroundColor(toolCalls.contains(where: { $0.status == .failed }) ? theme.dangerRed : theme.textSecondary)
+                                .foregroundColor(failed ? theme.dangerRed : theme.textSecondary)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 8)

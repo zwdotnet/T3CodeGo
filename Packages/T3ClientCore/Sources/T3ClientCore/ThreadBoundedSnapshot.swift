@@ -197,6 +197,7 @@ public struct TurnItem: Decodable, Sendable {
     let requestForm: RequestForm?
     let subagentId: String?
     let inputIntent: String?
+    let isInterimReply: Bool
     let attachments: [QueuedAttachment]?
     let textOmitted: Bool
     let startedAt: String?
@@ -209,7 +210,7 @@ public struct TurnItem: Decodable, Sendable {
         case id, threadId, type, messageId, text, title, status, streaming, exitCode
         case message, markdown, input, description, fileName, prompt, summary, toolName, pattern
         case ordinal, runId, requestId, subagentId, inputIntent, progress, result, questions, steps, attachments
-        case textOmitted, startedAt, completedAt, updatedAt, viewedImagePath, output
+        case textOmitted, startedAt, completedAt, updatedAt, viewedImagePath, output, phase, delivery
     }
 
     public init(from decoder: Decoder) throws {
@@ -217,6 +218,13 @@ public struct TurnItem: Decodable, Sendable {
         id = try fields.decode(TurnItemID.self, forKey: .id)
         threadId = try fields.decode(ThreadID.self, forKey: .threadId)
         type = try fields.decode(String.self, forKey: .type)
+        if type == "assistant_message" {
+            let phase = try fields.decodeIfPresent(String.self, forKey: .phase)
+            let delivery = try fields.decodeIfPresent(String.self, forKey: .delivery)
+            isInterimReply = phase == "commentary" || phase == "partial_answer" || delivery == "async"
+        } else {
+            isInterimReply = false
+        }
         ordinal = try fields.decodeIfPresent(UInt64.self, forKey: .ordinal)
         runId = try fields.decodeIfPresent(String.self, forKey: .runId)
         requestId = try fields.decodeIfPresent(String.self, forKey: .requestId)
@@ -227,7 +235,7 @@ public struct TurnItem: Decodable, Sendable {
         completedAt = try fields.decodeIfPresent(String.self, forKey: .completedAt)
         updatedAt = try fields.decodeIfPresent(String.self, forKey: .updatedAt)
         textOmitted = try fields.decodeIfPresent(Bool.self, forKey: .textOmitted) ?? false
-        viewedImagePath = try fields.decodeIfPresent(String.self, forKey: .viewedImagePath)
+        viewedImagePath = try fields.decodeIfPresent(String.self, forKey: .viewedImagePath).map(ReadThreadFile.nativePath)
         if type == "dynamic_tool", viewedImagePath == nil {
             outputImageCount = try fields.decodeIfPresent(ToolOutputImages.self, forKey: .output)?.count ?? 0
         } else {

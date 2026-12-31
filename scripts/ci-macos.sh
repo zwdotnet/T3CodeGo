@@ -10,6 +10,7 @@ esac
 candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
+    if [[ "$focus" == attention && "$lane" != device ]]; then focus=testCandidateAttention; fi
     if [[ "$focus" == media && "$lane" != device ]]; then focus=testCandidateMedia; fi
     if [[ "$focus" == chat-ui ]]; then
         # 包用例已通过，底座或宿主单独修复时只构建设备并采集会话截图。
@@ -21,7 +22,7 @@ if [[ "$candidate" == true ]]; then
         exit 2
     fi
     case "$lane:$focus" in
-        *:|*:chat|*:layout|device:build|device:media|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
+        *:|*:chat|*:layout|device:build|device:attention|device:media|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
         *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
     esac
     if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
@@ -66,6 +67,9 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == attention ]]; then
+            package_test+=(--filter ConversationActivityTests)
+            expected=5
         elif [[ "$focus" == media ]]; then
             package_test+=(--filter MediaAccessTests)
             expected=3
@@ -176,6 +180,10 @@ if [[ "$candidate" == true && "$lane" == ipad ]]; then
     defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
 fi
 xcrun simctl bootstatus "$udid" -b
+if [[ "$candidate" == true && "$focus" == testCandidateAttention && "$lane" == iphone ]]; then
+    assets=T3CodeGo/Resources/Assets.xcassets
+    xcrun simctl addmedia "$udid" "$assets/AppMark.imageset/AppMark.png" "$assets/AppIcon.appiconset/Icon-60@3x.png"
+fi
 xcodebuild "${project[@]}" -showdestinations > "$logs/destinations.log" 2>&1
 appearance=light
 if [[ "$lane" == iphone ]]; then appearance=dark; fi

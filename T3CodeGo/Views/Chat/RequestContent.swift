@@ -218,7 +218,7 @@ private struct QuestionFiles: View {
             if let limits = workspace.access?.uploads, limits.questions {
                 Menu { AttachmentActions(transfer: transfer, limits: limits) } label: {
                     Label("添加答题附件", systemImage: "paperclip").font(.footnote).frame(minHeight: 34)
-                }.disabled(transfer.blocked)
+                }.disabled(transfer.blocked || files.count >= UploadLimits.attachmentCount)
             }
             AttachmentTray(transfer: transfer, workspace: workspace, scope: scope, files: files, question: true,
                            append: append, remove: remove)

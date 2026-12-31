@@ -32,6 +32,12 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
     public let interactionMode: String?
     public let activeProviderThreadId: String?
     public let activeRunId: RunID?
+    public let latestRunId: RunID?
+    let latestRunStartedAt: String?
+    let latestRunCompletedAt: String?
+    let latestRunQuiet: Bool?
+    let activityRunStartedAt: String?
+    let lastVisitedAt: String?
     public let activityRunStatus: String?
     public let pendingRuntimeRequest: PendingRequest?
     public let updatedAt: String
@@ -54,9 +60,36 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    public var updatedDate: Date? {
-        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: updatedAt.contains("."))
-        return try? format.parse(updatedAt)
+    private static func date(_ value: String) -> Date? {
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: value.contains("."))
+        return try? format.parse(value)
+    }
+
+    public var updatedDate: Date? { Self.date(updatedAt) }
+
+    public enum Attention: Codable, Equatable, Sendable {
+        case running(String)
+        case completed(String)
+    }
+
+    /// 运行进度会不断改变 updatedAt。按运行和阶段区分已读，完成后只再提醒一次。
+    public func attention(after read: Attention?) -> Attention? {
+        guard !isSubagent else { return nil }
+        let activity: Attention
+        let occurredAt: String?
+        if isExecuting {
+            occurredAt = activityRunStartedAt ?? latestRunStartedAt
+            activity = .running(activeRunId?.rawValue ?? latestRunId?.rawValue ?? occurredAt ?? "")
+        } else {
+            guard !waitingForInput, latestRunQuiet != true,
+                  status == "completed" || (status == "idle" && latestRunCompletedAt != nil) else { return nil }
+            occurredAt = latestRunCompletedAt ?? updatedAt
+            activity = .completed(latestRunId?.rawValue ?? latestRunCompletedAt ?? updatedAt)
+        }
+        guard read != activity else { return nil }
+        if let visited = lastVisitedAt.flatMap(Self.date), let event = occurredAt.flatMap(Self.date),
+           visited >= event { return nil }
+        return activity
     }
 
     public func parentID(in environment: String) -> ThreadID? {

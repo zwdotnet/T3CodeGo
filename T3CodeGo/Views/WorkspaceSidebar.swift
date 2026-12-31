@@ -15,6 +15,7 @@ final class SidebarState: ObservableObject {
     @Published var archived = false
     @Published var searching = false
     @Published var query = ""
+    @Published var attentionExpanded = true
 
     func reveal(_ workspace: CachedWorkspace, connection: UUID, initial: Bool) {
         let restored = expansion[connection] != nil && expansion[connection]?.lastThread == workspace.threadId
@@ -39,6 +40,7 @@ final class SidebarState: ObservableObject {
 
 @MainActor
 struct WorkspaceSidebar: View {
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject var store: WorkspaceStore
     @ObservedObject var state: SidebarState
     let theme: AppTheme
@@ -55,7 +57,11 @@ struct WorkspaceSidebar: View {
     private var query: String { state.query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
+        let threads = store.workspace?.snapshot.listedThreads(archived: state.archived) ?? []
         VStack(spacing: 0) {
+            if let workspace = store.workspace, !state.archived, !state.searching {
+                attention(threads.filter(workspace.needsAttention), projects: workspace.snapshot.projects)
+            }
             navigation
             if state.searching { searchField }
             if let host = store.active {
@@ -71,7 +77,7 @@ struct WorkspaceSidebar: View {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     if let host = store.active, let workspace = store.workspace {
-                        projects(workspace, connection: host.id)
+                        projects(workspace, threads: threads, connection: host.id)
                     } else if store.loading {
                         ProgressView("读取项目…").padding(12)
                     }
@@ -117,6 +123,41 @@ struct WorkspaceSidebar: View {
     private func reveal(initial: Bool) {
         guard let host = store.active, let workspace = store.workspace else { return }
         state.reveal(workspace, connection: host.id, initial: initial)
+    }
+
+    @ViewBuilder
+    private func attention(_ threads: [ThreadListing], projects: [ProjectSummary]) -> some View {
+        if !threads.isEmpty {
+            Button {
+                Haptic.selection()
+                withAnimation(state.attentionExpanded ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                    state.attentionExpanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("关注会话").font(.system(size: 14, weight: .medium))
+                    Spacer()
+                    Image(systemName: state.attentionExpanded ? "chevron.down" : "chevron.right").font(.caption)
+                }
+                .foregroundColor(theme.textSecondary)
+                .padding(.horizontal, 18).frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityValue(state.attentionExpanded ? "已展开" : "已收起")
+            .accessibilityIdentifier("sidebar.attention")
+            if state.attentionExpanded {
+                let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.title) })
+                let count = min(threads.count, verticalSizeClass == .compact ? 1 : 3)
+                ScrollView(.vertical, showsIndicators: threads.count > count) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(threads) { thread in
+                            row(thread, duplicate: false, attentionProject: names[thread.projectId] ?? "")
+                        }
+                    }.padding(.horizontal, 10)
+                }
+                .frame(height: CGFloat(count) * 50).padding(.bottom, 6)
+            }
+            Divider()
+        }
     }
 
     private var navigation: some View {
@@ -199,9 +240,9 @@ struct WorkspaceSidebar: View {
     }
 
     @ViewBuilder
-    private func projects(_ workspace: CachedWorkspace, connection: UUID) -> some View {
+    private func projects(_ workspace: CachedWorkspace, threads: [ThreadListing], connection: UUID) -> some View {
         let snapshot = workspace.snapshot
-        let rows = Dictionary(grouping: snapshot.listedThreads(archived: state.archived), by: \.projectId)
+        let rows = Dictionary(grouping: threads, by: \.projectId)
         let duplicates = Dictionary(grouping: snapshot.projects, by: \.title)
         let visible = snapshot.projects.filter { project in
             let items = rows[project.id] ?? []
@@ -289,15 +330,20 @@ struct WorkspaceSidebar: View {
         }
     }
 
-    private func row(_ thread: ThreadListing, duplicate: Bool) -> some View {
+    private func row(_ thread: ThreadListing, duplicate: Bool, attentionProject: String? = nil) -> some View {
         let selected = thread.id == store.thread?.id
         return Button { open(thread) } label: {
             HStack(spacing: 8) {
-                status(thread).frame(width: 14)
+                if attentionProject != nil && !thread.isExecuting {
+                    Circle().fill(theme.onlineGreen).frame(width: 8, height: 8).frame(width: 14)
+                        .accessibilityLabel("已完成，未读")
+                } else { status(thread).frame(width: 14) }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(thread.title.isEmpty ? "未命名会话" : thread.title).lineLimit(1)
                         .font(.system(size: 14, weight: selected ? .medium : .regular))
-                    if duplicate {
+                    if let attentionProject {
+                        Text(attentionProject).lineLimit(1).font(.caption2).foregroundColor(theme.textSecondary)
+                    } else if duplicate {
                         Text(thread.id.rawValue).lineLimit(1).truncationMode(.middle).font(.caption2)
                     }
                 }
@@ -307,13 +353,13 @@ struct WorkspaceSidebar: View {
                         .frame(maxWidth: 68, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            .foregroundColor(selected ? theme.textPrimary : theme.textSecondary)
+            .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: attentionProject == nil ? 38 : 50, alignment: .leading)
+            .foregroundColor(selected || attentionProject != nil ? theme.textPrimary : theme.textSecondary)
             .background(RoundedRectangle(cornerRadius: 10).fill(selected ? theme.selectedRow : Color.clear))
             .contentShape(Rectangle())
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("thread." + thread.id.rawValue)
+        .accessibilityIdentifier((attentionProject == nil ? "thread." : "attention.thread.") + thread.id.rawValue)
     }
 
     @ViewBuilder

@@ -1,6 +1,6 @@
 import Foundation
 
-public struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
+public struct QueuedAttachment: Codable, Hashable, Identifiable, Sendable {
     public let type: String?
     public let id: String
     public let name: String
@@ -13,7 +13,7 @@ public struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-public struct QueuedMessage: Identifiable, Equatable, Sendable {
+public struct QueuedMessage: Identifiable, Hashable, Sendable {
     public let id: RunID
     public let threadId: ThreadID
     public let messageId: MessageID?
@@ -22,14 +22,18 @@ public struct QueuedMessage: Identifiable, Equatable, Sendable {
     public let text: String?
     public let attachments: [QueuedAttachment]
     public let canEdit: Bool
+    public let sendingWhenReady: Bool
+    fileprivate let activeRunId: RunID?
     private let updatedAt: String?
 
-    init(run: ThreadRun, message: ThreadMessage?) {
+    init(run: ThreadRun, message: ThreadMessage?, activeRunId: RunID?) {
         id = run.id
         threadId = run.threadId
         messageId = run.userMessageId
         position = run.queuePosition
         held = run.queueHeld == true
+        self.activeRunId = activeRunId
+        sendingWhenReady = run.steerWhenReadyRunId != nil
         if let message, message.role == .user, message.threadId == run.threadId,
            message.id == run.userMessageId, message.runId == run.id.rawValue {
             text = message.text
@@ -46,19 +50,25 @@ public struct QueuedMessage: Identifiable, Equatable, Sendable {
 
     public func sameRevision(as other: QueuedMessage) -> Bool {
         id == other.id && threadId == other.threadId && messageId == other.messageId &&
-            text == other.text && updatedAt == other.updatedAt && attachments == other.attachments && canEdit == other.canEdit
+            text == other.text && updatedAt == other.updatedAt && attachments == other.attachments && canEdit == other.canEdit &&
+            sendingWhenReady == other.sendingWhenReady
     }
 
     public func edit(_ replacement: String) -> InteractionCommand? {
         guard canEdit, replacement != text, !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        return InteractionCommand(queue: self, text: replacement)
+        return InteractionCommand(queue: self, action: .edit(replacement))
     }
 
     public func cancel() -> InteractionCommand? {
         guard text != nil else { return nil }
-        return InteractionCommand(queue: self, text: nil)
+        return InteractionCommand(queue: self, action: .cancel)
+    }
+
+    public func sendNow() -> InteractionCommand? {
+        guard canEdit, !sendingWhenReady else { return nil }
+        return InteractionCommand(queue: self, action: .sendNow)
     }
 }
 
@@ -151,6 +161,9 @@ public struct InteractionCommand: RPCPayload, Equatable {
     let originalRequest: PendingRequest?
     private let type: String
     private let runId: RunID?
+    private let queuedRunId: RunID?
+    fileprivate let targetRunId: RunID?
+    public var sendsImmediately: Bool { queuedRunId != nil || type == "queued-run.start" }
     private let requestId: String?
     public let text: String?
     private let decision: String?
@@ -159,18 +172,34 @@ public struct InteractionCommand: RPCPayload, Equatable {
     let attachmentsByQuestionId: [String: [MessageDispatch.Attachment]]?
 
     private enum CodingKeys: CodingKey {
-        case type, commandId, threadId, runId, requestId, text, decision, feedback, answers
+        case type, commandId, threadId, runId, queuedRunId, targetRunId, requestId, text, decision, feedback, answers
         case attachmentsByQuestionId
     }
 
-    fileprivate init(queue: QueuedMessage, text: String?) {
+    fileprivate enum QueueAction { case edit(String), cancel, sendNow }
+
+    fileprivate init(queue: QueuedMessage, action: QueueAction) {
         originalQueue = queue
         originalRequest = nil
-        type = text == nil ? "queued-run.cancel" : "queued-run.edit"
+        // 复用主机队列中的原消息及附件。运行中追加给当前轮，停止时直接启动目标项。
+        switch action {
+        case .edit(let replacement):
+            type = "queued-run.edit"
+            text = replacement
+            targetRunId = nil
+        case .cancel:
+            type = "queued-run.cancel"
+            text = nil
+            targetRunId = nil
+        case .sendNow:
+            type = queue.activeRunId == nil ? "queued-run.start" : "queued-message.promote-to-steer"
+            text = nil
+            targetRunId = queue.activeRunId
+        }
         target = .queue(queue.id)
         threadId = queue.threadId
-        runId = queue.id
-        self.text = text
+        runId = targetRunId == nil ? queue.id : nil
+        queuedRunId = targetRunId == nil ? nil : queue.id
         requestId = nil
         decision = nil
         feedback = nil
@@ -186,6 +215,8 @@ public struct InteractionCommand: RPCPayload, Equatable {
         target = .request(request.id)
         threadId = request.threadId
         runId = nil
+        queuedRunId = nil
+        targetRunId = nil
         text = nil
         requestId = request.id
         self.decision = decision
@@ -196,7 +227,10 @@ public struct InteractionCommand: RPCPayload, Equatable {
 
     public func matches(_ timeline: ThreadTimeline) -> Bool {
         guard timeline.threadId == threadId else { return false }
-        if let originalQueue { return timeline.queuedMessages.contains(where: originalQueue.sameRevision) }
+        if let originalQueue {
+            if sendsImmediately && targetRunId != timeline.activeRunId { return false }
+            return timeline.queuedMessages.contains(where: originalQueue.sameRevision)
+        }
         if let originalRequest { return timeline.pendingRequests.contains(originalRequest) }
         return false
     }
@@ -217,6 +251,11 @@ extension ThreadTimeline {
     }
 
     func matches(_ command: InteractionCommand, in shell: ShellSnapshot) -> Bool {
-        !controls(in: shell).archived && command.matches(self)
+        let controls = controls(in: shell)
+        guard !controls.archived, command.matches(self) else { return false }
+        guard command.sendsImmediately else { return true }
+        if let active = command.targetRunId { return controls.activeRunId == active }
+        guard let thread = shell.thread(threadId) else { return false }
+        return thread.activeRunId == nil && !thread.isExecuting && !thread.waitingForInput && pendingRequestCount == 0
     }
 }

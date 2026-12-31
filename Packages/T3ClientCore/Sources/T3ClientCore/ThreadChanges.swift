@@ -8,6 +8,7 @@ struct ThreadRun: Decodable, Sendable {
     let status: String
     let queuePosition: Int?
     let queueHeld: Bool?
+    let steerWhenReadyRunId: RunID?
     let requestedAt: String?
     let workStartedAt: String?
     let startedAt: String?
@@ -17,6 +18,14 @@ struct ThreadRun: Decodable, Sendable {
 
     var active: Bool { status == "queued" || interruptible }
     var interruptible: Bool { ["preparing", "starting", "running", "waiting"].contains(status) }
+
+    var issue: ReadingItem.RunIssue? {
+        switch status {
+        case "failed": return .failed
+        case "interrupted", "cancelled": return .interrupted
+        default: return nil
+        }
+    }
 }
 
 struct RuntimeRequest: Decodable, Equatable, Sendable {

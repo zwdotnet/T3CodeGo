@@ -8,14 +8,27 @@ struct CachedWorkspace: Codable, Equatable {
     let fetchedAt: Date
     var projectId: ProjectID?
     var threadId: ThreadID?
+    // 随连接的 shell 一起持久化，兼容早期没有已读标记的缓存。
+    private var readActivities: [String: ThreadListing.Attention]?
 
-    init(snapshot: ShellSnapshot, projectId: ProjectID?, threadId: ThreadID?) {
+    init(snapshot: ShellSnapshot, projectId: ProjectID?, threadId: ThreadID?, previous: CachedWorkspace? = nil) {
         version = 1
         self.snapshot = snapshot
+        readActivities = previous?.readActivities
         fetchedAt = Date()
         let thread = threadId.flatMap(snapshot.thread)
         self.threadId = thread?.id
         self.projectId = thread?.projectId ?? snapshot.projects.first { $0.id == projectId }?.id ?? snapshot.projects.first?.id
+    }
+
+    func needsAttention(_ thread: ThreadListing) -> Bool {
+        thread.attention(after: readActivities?[thread.id.rawValue]) != nil
+    }
+
+    mutating func markRead(_ thread: ThreadListing) {
+        guard let activity = thread.attention(after: readActivities?[thread.id.rawValue]) else { return }
+        if readActivities == nil { readActivities = [:] }
+        readActivities?[thread.id.rawValue] = activity
     }
 }
 
@@ -35,6 +48,7 @@ struct ReadingWindow {
     let threadId: ThreadID
     let projectId: ProjectID
     let rows: [ReadingItem]
+    let finalReplyIDs: Set<String>
     let fetchedAt: Date
     let historyCursor: String?
     let hasMore: Bool
@@ -64,6 +78,7 @@ struct ReadingWindow {
         threadId = timeline.threadId
         projectId = timeline.projectId
         rows = timeline.rows
+        finalReplyIDs = timeline.finalReplyIDs
         let receivedAt = Date()
         fetchedAt = receivedAt
         historyCursor = timeline.historyCursor
@@ -88,6 +103,10 @@ struct ReadingWindow {
         projectId = thread.projectId
         self.slice = slice
         rows = slice.rows
+        let running = thread.isExecuting || thread.waitingForInput
+        let unfinished = thread.activeRunId ?? (running ? thread.latestRunId : nil)
+        finalReplyIDs = ReadingItem.finalReplyIDs(in: rows, unfinishedRuns: unfinished.map { Set([$0.rawValue]) } ?? [],
+                                                  running: running)
         fetchedAt = Date(timeIntervalSince1970: state.lastSyncedAt)
         historyCursor = state.oldestCursor
         hasMore = state.hasMoreRemote

@@ -7,6 +7,7 @@ public struct UploadLimits: Equatable, Sendable {
     public let images: Bool
     public let files: UInt64?
     public let questions: Bool
+    public static let attachmentCount = 100
     public static let imageBytes: UInt64 = 10 * 1024 * 1024
     public static let imageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 
@@ -28,7 +29,7 @@ public struct UploadLimits: Equatable, Sendable {
             guard let files else { throw T3Error.attachmentUnsupported }
             guard upload.sizeBytes <= files else { throw T3Error.attachmentLimit }
         }
-        guard attachments.count < 100 else { throw T3Error.attachmentLimit }
+        guard attachments.count < Self.attachmentCount else { throw T3Error.attachmentLimit }
         var remaining: UInt64 = 80 * 1024 * 1024
         for item in attachments where item.type == .image || Self.imageTypes.contains(item.mimeType) {
             guard item.sizeBytes <= remaining else { throw T3Error.attachmentLimit }
@@ -120,7 +121,16 @@ struct ReadThreadFile: RPCPayload {
     }
     let resource: Resource
 
+    // Read 工具在 Windows 上也会返回 /C:/…，且原生路径中的 #、% 是文件名的一部分。
+    static func nativePath(_ path: String) -> String {
+        let value = path.replacingOccurrences(of: "\\", with: "/")
+        if value.hasPrefix("/"), let drive = value.dropFirst().first, drive.isASCII, drive.isLetter,
+           value.dropFirst(2).hasPrefix(":/") { return String(value.dropFirst()) }
+        return value
+    }
+
     init(threadId: ThreadID, path: String, download: Bool) throws {
+        let path = Self.nativePath(path)
         guard !path.isEmpty, path.utf16.count <= 4096,
               !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !path.hasPrefix("//"), !path.hasPrefix("\\\\") else { throw T3Error.attachmentUnsupported }
@@ -182,13 +192,10 @@ public enum ChatImageSource: Equatable, Sendable {
         if let fragment = value.firstIndex(of: "#"), value[..<fragment].contains(".") {
             value = String(value[..<fragment])
         }
-        value = (value.removingPercentEncoding ?? value).replacingOccurrences(of: "\\", with: "/")
+        value = ReadThreadFile.nativePath(value.removingPercentEncoding ?? value)
         if let location = value.range(of: #"[:][0-9]+(?::[0-9]+)?$"#, options: .regularExpression) {
             value.removeSubrange(location)
         }
-        // T3 桌面链接将盘符路径写为 /C:/…，主机文件接口需要 C:/…。
-        if value.hasPrefix("/"), let drive = value.dropFirst().first, drive.isASCII, drive.isLetter,
-           value.dropFirst(2).hasPrefix(":/") { value.removeFirst() }
         let drivePath = value.first?.isASCII == true && value.first?.isLetter == true && value.dropFirst().hasPrefix(":/")
         guard !value.isEmpty, !value.hasPrefix("//"),
               drivePath || !value.prefix(while: { $0 != "/" }).contains(":") else {

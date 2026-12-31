@@ -149,14 +149,18 @@ final class InteractionStore: ObservableObject {
         guard let item = queue.first(where: { $0.id == id }) else {
             if let edit = local.edits[id], edit.text == edit.original.text { local.edits[id] = nil }
             if command != nil || known.contains(target) {
-                notice = timeline.runStatus(id) == "cancelled" ? "排队项已撤回" : "该项已离开队列"
+                // 转为追加消息时，主机会先取消原排队运行，再把用户消息并入正在执行的任务。
+                let withdrawn = command?.sendsImmediately == false && timeline.runStatus(id) == "cancelled"
+                notice = withdrawn ? "排队项已撤回" : "该项已离开队列"
             }
             finish(target)
             return
         }
         guard let command, !command.matches(timeline) else { return }
         finish(target)
-        if let text = command.text, item.text == text, item.messageId == local.edits[id]?.original.messageId {
+        if command.sendsImmediately && item.sendingWhenReady {
+            notice = "当前任务就绪后立即发送"
+        } else if let text = command.text, item.text == text, item.messageId == local.edits[id]?.original.messageId {
             local.edits[id] = nil
             notice = "排队内容已更新"
         } else { notice = T3Error.queueChanged.localizedDescription }
@@ -170,6 +174,12 @@ final class InteractionStore: ObservableObject {
     func beginEditing(_ item: QueuedMessage) {
         guard canAct(.queue(item.id)), item.canEdit, let text = item.text, queue.contains(item) else { return }
         local.edits[item.id] = QueueEdit(original: item, text: text)
+    }
+
+    func sendNow(_ item: QueuedMessage) {
+        guard let scope, queue.contains(item), local.edits[item.id] == nil,
+              let command = item.sendNow() else { return }
+        submit(command, in: scope)
     }
 
     func edit(_ text: String, for id: RunID) {

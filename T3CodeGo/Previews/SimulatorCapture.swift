@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography, media
+    case pairing, connected, offline, conversation, typography, media, attention
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -32,11 +32,13 @@ enum SimulatorCapture: String {
                                         environmentId: "studio", label: "工作室电脑", serverVersion: "0.1.18",
                                         requestedAccess: .interactive)
         let chat = self == .conversation || self == .typography || self == .media
-        let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data((chat ? Self.chatShell : Self.shell).utf8))
+        let projects = self == .attention ? Self.attentionShell : (chat ? Self.chatShell : Self.shell)
+        let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data(projects.utf8))
         let source: String
         switch self {
         case .conversation: source = Self.conversationThread
         case .media: source = Self.mediaThread
+        case .attention: source = Self.stages
         case .typography: source = Self.typographyThread
         default: source = Self.thread
         }
@@ -50,7 +52,7 @@ enum SimulatorCapture: String {
         if self == .conversation {
             let file = MessageDispatch.Attachment(type: .image, id: "draft", name: "草稿.png", mimeType: "image/png", sizeBytes: 512)
             try await delivery.save(MessageDraft(version: 2, text: "", attachments: [file]), in: scope)
-        } else if !chat {
+        } else if !chat && self != .attention {
             try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
         }
         var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: true)
@@ -59,13 +61,20 @@ enum SimulatorCapture: String {
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
                                 access: self == .offline ? nil : access,
                                 shell: shell, timeline: timeline, loadingHistory: false, historyIssue: nil)
-        let next = chat ? Self.thinking : Self.empty
-        var second = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(next.utf8)))
-        try second.apply(.synchronized)
-        let other = LiveUpdate(phase: .synchronized, access: access, shell: shell, timeline: second,
-                               loadingHistory: false, historyIssue: nil)
-        store.showCapture(profile, update: update, models: models, alternate: other)
+        let others = self == .attention ? [Self.runningStage, Self.finishedThread] : [chat ? Self.thinking : Self.empty]
+        let alternatives = try others.map { json -> LiveUpdate in
+            var other = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(json.utf8)))
+            try other.apply(.synchronized)
+            return LiveUpdate(phase: .synchronized, access: access, shell: shell, timeline: other,
+                              loadingHistory: false, historyIssue: nil)
+        }
+        store.showCapture(profile, update: update, models: models, alternatives: alternatives)
         return (check, store)
+    }
+
+    static func photoReceipt(_ info: AttachmentUpload, number: Int) -> MessageDispatch.Attachment {
+        MessageDispatch.Attachment(type: info.type, id: "picked-\(number)", name: info.name,
+                                   mimeType: info.mimeType, sizeBytes: info.sizeBytes)
     }
 
     private struct PreviewTransport: HTTPTransport {
@@ -116,7 +125,7 @@ enum SimulatorCapture: String {
         case .file("D:/demo files/山景 (2).png"):
             width = 640
             color = .systemBlue
-        case .file("导出/晚霞 (3).png"):
+        case .file("导出/晚霞 (3).png"), .file("D:/demo files/晚霞 (3).png"):
             width = 960
             color = .systemOrange
         default: throw T3Error.attachmentUnsupported
@@ -149,6 +158,71 @@ enum SimulatorCapture: String {
         {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-08-01T07:10:00Z",
          "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}}],
      "archivedThreads":[]}
+    """#
+
+    private static let attentionShell = #"""
+    {"snapshotSequence":28,"projects":[{"id":"p","title":"图像工作室","workspaceRoot":"/workspace/Studio"},
+      {"id":"archive","title":"出版设计","workspaceRoot":"/workspace/Print"}],
+     "threads":[
+       {"id":"t","projectId":"p","title":"山景插画","status":"completed","latestRunId":"r","updatedAt":"2026-12-31T07:30:00Z",
+        "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}},
+       {"id":"book","projectId":"archive","title":"校对画册目录","status":"completed","latestRunId":"book-run",
+        "latestRunCompletedAt":"2026-12-31T07:35:00Z","updatedAt":"2026-12-31T07:35:00Z"},
+       {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-12-31T07:10:00Z",
+        "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}}],
+     "archivedThreads":[]}
+    """#
+
+    private static let stages = #"""
+    {"snapshotSequence":24,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":6,
+     "projection":{"thread":{"id":"t","projectId":"p","title":"山景插画"},"messages":[],
+       "runs":[{"id":"r","threadId":"t","ordinal":1,"status":"completed","userMessageId":"m"}],
+       "visibleTurnItems":[
+        {"position":0,"visibility":"local","sourceThreadId":"t","sourceItemId":"u",
+         "item":{"id":"u","threadId":"t","runId":"r","type":"user_message","messageId":"m","text":"给这组插画配一套春季色板。"}},
+        {"position":1,"visibility":"local","sourceThreadId":"t","sourceItemId":"one",
+         "item":{"id":"one","threadId":"t","runId":"r","type":"assistant_message","messageId":"a","phase":"commentary",
+           "text":"我先提取天空和山脊的主色。","updatedAt":"2026-12-31T07:28:00Z"}},
+        {"position":2,"visibility":"local","sourceThreadId":"t","sourceItemId":"two",
+         "item":{"id":"two","threadId":"t","runId":"r","type":"assistant_message","messageId":"b","phase":"partial_answer",
+           "text":"主色已经选好，正在核对文字对比度。","updatedAt":"2026-12-31T07:29:00Z"}},
+        {"position":3,"visibility":"local","sourceThreadId":"t","sourceItemId":"read1",
+         "item":{"id":"read1","threadId":"t","runId":"r","type":"dynamic_tool","toolName":"Read","status":"completed",
+           "viewedImagePath":"/D:/demo files/山景 (2).png"}},
+        {"position":4,"visibility":"local","sourceThreadId":"t","sourceItemId":"read2",
+         "item":{"id":"read2","threadId":"t","runId":"r","type":"dynamic_tool","toolName":"Read","status":"completed",
+           "viewedImagePath":"D:\\demo files\\晚霞 (3).png"}},
+        {"position":5,"visibility":"local","sourceThreadId":"t","sourceItemId":"three",
+         "item":{"id":"three","threadId":"t","runId":"r","type":"assistant_message","messageId":"c","phase":"final_answer",
+           "text":"**春季色板已完成。** 天空用浅青色，山脊用松绿色，标题用墨蓝色。","updatedAt":"2026-12-31T07:30:00Z"}}]}}
+    """#
+
+    private static let runningStage = #"""
+    {"snapshotSequence":25,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":5,
+     "projection":{"thread":{"id":"t2","projectId":"p","title":"整理色板"},
+       "runs":[{"id":"r2","threadId":"t2","ordinal":1,"status":"running","userMessageId":"m2"},
+               {"id":"next","threadId":"t2","ordinal":2,"status":"queued","queuePosition":1,"userMessageId":"q"}],
+       "messages":[{"id":"q","threadId":"t2","role":"user","runId":"next","text":"再补充一版深色背景。","streaming":false,
+                    "attachments":[{"id":"input","type":"image","mimeType":"image/png","name":"背景.png"}]}],
+       "visibleTurnItems":[
+        {"position":0,"visibility":"local","sourceThreadId":"t2","sourceItemId":"u",
+         "item":{"id":"u","threadId":"t2","runId":"r2","type":"user_message","messageId":"m2","text":"整理一下印刷用色。"}},
+        {"position":1,"visibility":"local","sourceThreadId":"t2","sourceItemId":"a",
+         "item":{"id":"a","threadId":"t2","runId":"r2","type":"assistant_message","messageId":"a2",
+          "text":"已找到三组颜色，正在检查印刷效果。","updatedAt":"2026-12-31T07:10:00Z"}},
+        {"position":2,"visibility":"local","sourceThreadId":"t2","sourceItemId":"first",
+         "item":{"id":"first","threadId":"t2","runId":"r2","type":"command_execution","description":"检查印刷配置","status":"failed","exitCode":1}},
+        {"position":3,"visibility":"local","sourceThreadId":"t2","sourceItemId":"queued",
+         "item":{"id":"queued","threadId":"t2","runId":"next","type":"user_message","messageId":"q","inputIntent":"queued_turn","text":"再补充一版深色背景。"}},
+        {"position":4,"visibility":"local","sourceThreadId":"t2","sourceItemId":"second",
+         "item":{"id":"second","threadId":"t2","runId":"r2","type":"dynamic_tool","toolName":"核对色板","status":"running"}}]}}
+    """#
+
+    private static let finishedThread = #"""
+    {"snapshotSequence":26,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":1,
+     "projection":{"thread":{"id":"book","projectId":"archive","title":"校对画册目录"},"visibleTurnItems":[],
+       "messages":[{"id":"book-answer","threadId":"book","role":"assistant","runId":"book-run",
+         "text":"目录与正文页码一致。","updatedAt":"2026-12-31T07:35:00Z","streaming":false}]}}
     """#
 
     private static let mediaThread = #"""

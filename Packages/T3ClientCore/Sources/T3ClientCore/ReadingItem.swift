@@ -3,12 +3,14 @@ import Foundation
 /// 版本化缓存和界面只保留用户可见部分。工具只取摘要，不保留原始输入输出对象。
 public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     public enum Kind: String, Codable, Sendable { case user, assistant, notice, activity }
+    public enum RunIssue: String, Codable, Sendable { case failed, interrupted }
     public let id: String
     public let kind: Kind
     public internal(set) var text: String
     public internal(set) var streaming: Bool
     public let activityType: String?
     public internal(set) var status: String?
+    public internal(set) var runIssue: RunIssue?
     public internal(set) var decision: String?
     public let exitCode: Int?
     // 旧版缓存没有这些关联字段，仍可离线显示。
@@ -27,6 +29,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
     public let requestId: String?
     let subagentId: String?
     let queuedInput: Bool?
+    private let interimReply: Bool?
 
     init(_ row: ProjectedTurnItem, detail: ThreadMessage? = nil) {
         let item = row.item
@@ -44,6 +47,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
         requestId = item.requestId
         subagentId = item.subagentId
         queuedInput = item.inputIntent == "queued_turn"
+        interimReply = item.isInterimReply ? true : nil
         let source = row.sourceThreadId.rawValue
         id = "\(source.utf8.count):\(source)\(row.sourceItemId.rawValue)"
         switch item.type {
@@ -80,6 +84,7 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
         requestId = nil
         subagentId = nil
         queuedInput = nil
+        interimReply = nil
         id = Self.messageRowID(message.id)
         switch message.role {
         case .user: kind = .user
@@ -108,6 +113,35 @@ public struct ReadingItem: Codable, Equatable, Identifiable, Sendable {
         }
         runId = runId ?? message.runId
         startedAt = startedAt ?? message.createdAt
+    }
+
+    /// 每次运行只取最后一条正式答复。旧消息缺少运行标识时，以用户消息划分轮次。
+    public static func finalReplyIDs(in rows: [ReadingItem], unfinishedRuns: Set<String>, running: Bool) -> Set<String> {
+        var result = Set<String>()
+        var seenRuns = unfinishedRuns
+        var latestTurn = true
+        var foundReply = false
+        var unassignedReply = false
+        for row in rows.reversed() {
+            if row.kind == .user {
+                latestTurn = false
+                foundReply = false
+                unassignedReply = false
+                continue
+            }
+            guard row.kind == .assistant, row.interimReply != true,
+                  row.streaming || !row.text.isEmpty || row.attachments?.isEmpty == false else { continue }
+            let isLast: Bool
+            if let run = row.runId {
+                isLast = seenRuns.insert(run).inserted && !unassignedReply
+            } else {
+                isLast = !foundReply && !(latestTurn && running)
+                unassignedReply = true
+            }
+            foundReply = true
+            if isLast && !row.streaming && row.runIssue == nil { result.insert(row.id) }
+        }
+        return result
     }
 }
 

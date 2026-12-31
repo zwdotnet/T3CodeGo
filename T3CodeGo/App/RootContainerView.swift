@@ -233,6 +233,7 @@ struct RootContainerView: View {
     @ViewBuilder
     private func conversation(_ host: ConnectionProfile, window: ReadingWindow) -> some View {
         let address = DeliveryScope(profile: host, threadId: window.threadId)
+        let unread = visibleUnreadThread
         if let parent = store.parentThread {
             Button { store.open(parent) } label: { Label("返回主会话 · " + parent.title, systemImage: "arrow.uturn.left") }
                 .font(.footnote).lineLimit(1).frame(minHeight: 38)
@@ -261,10 +262,21 @@ struct RootContainerView: View {
             fileAccessDenied: store.access?.canReadFiles == false, pairAgain: { panel = .pairAgain },
             openQueue: { panel = .queue }
         )
+        .task(id: unread) {
+            if let unread, !Task.isCancelled { store.markRead(unread, connection: host.id) }
+        }
         InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
         ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,
                              info: { panel = .details }, create: create)
             .id(address)
+    }
+
+    // 仅当前台真实窗口可读时确认。抽屉预取、过期缓存或切换途中均不消费提醒。
+    private var visibleUnreadThread: ThreadListing? {
+        guard scenePhase == .active, panel == nil, pending == nil, !drawerOpen,
+              !store.cachedWindow, !store.loading, !store.offline, let thread = store.thread,
+              store.window?.threadId == thread.id, store.workspace?.needsAttention(thread) == true else { return nil }
+        return thread
     }
 
     private var status: String {

@@ -11,6 +11,7 @@ import sys
 
 CAPTURES = {
     'iphone': {
+        'testCandidateAttention': ['stages', 'attention', 'picker', 'photos'],
         'testCandidateMedia': ['media', 'second', 'first', 'inline', 'document'],
         'testChatPreview': ['standard', 'expanded', 'long'],
         'testCandidateChatLayout': ['conversation', 'process', 'reasoning-detail'],
@@ -22,6 +23,7 @@ CAPTURES = {
         'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
+        'testCandidateAttention': ['attention', 'read', 'running', 'send-now'],
         'testCandidateMedia': ['media', 'document', 'export'],
         'testChatPreview': ['standard', 'long'],
         'testCandidateWorkspace': ['streaming', 'approval'],
@@ -42,7 +44,7 @@ def capture_methods(lane, focus):
             selected.add('testChatPreview')
         return [method for method in CAPTURES[lane] if method in selected]
     return [method for method in CAPTURES[lane]
-            if focus == method or (focus in ('', 'ui') and method not in chat and method != 'testCandidateMedia')
+            if focus == method or (focus in ('', 'ui') and method not in chat and method not in {'testCandidateMedia', 'testCandidateAttention'})
             or (focus == 'panels' and method in PANELS)]
 
 

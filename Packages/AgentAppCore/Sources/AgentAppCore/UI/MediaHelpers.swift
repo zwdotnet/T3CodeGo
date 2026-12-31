@@ -138,11 +138,13 @@ public enum ImagePreparer {
 
 public struct MultiPhotoPicker: UIViewControllerRepresentable {
     public var maxSelection: Int
+    private let onLoading: ((Int) -> Void)?
     public let onPicked: ([UIImage]) -> Void
     @Environment(\.presentationMode) private var presentationMode
 
-    public init(maxSelection: Int = 4, onPicked: @escaping ([UIImage]) -> Void) {
+    public init(maxSelection: Int = 4, onLoading: ((Int) -> Void)? = nil, onPicked: @escaping ([UIImage]) -> Void) {
         self.maxSelection = maxSelection
+        self.onLoading = onLoading
         self.onPicked = onPicked
     }
 
@@ -154,6 +156,7 @@ public struct MultiPhotoPicker: UIViewControllerRepresentable {
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
         config.selectionLimit = max(1, maxSelection)
+        config.selection = .ordered
         config.preferredAssetRepresentationMode = .compatible
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = context.coordinator
@@ -170,6 +173,7 @@ public struct MultiPhotoPicker: UIViewControllerRepresentable {
         }
 
         public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            if !results.isEmpty { parent.onLoading?(results.count) }
             parent.presentationMode.wrappedValue.dismiss()
             guard !results.isEmpty else { return }
 
@@ -202,11 +206,11 @@ public struct MultiPhotoPicker: UIViewControllerRepresentable {
                 }
             }
 
-            group.notify(queue: .main) { [weak self] in
-                guard let self = self else { return }
+            // 多张原图可能在选择器关闭后才解码完成，保留本次回调直至全部返回。
+            group.notify(queue: .main) { [parent] in
                 let images = (0..<results.count).compactMap { ordered[$0] }
-                if !images.isEmpty {
-                    self.parent.onPicked(images)
+                if !images.isEmpty || parent.onLoading != nil {
+                    parent.onPicked(images)
                 }
             }
         }

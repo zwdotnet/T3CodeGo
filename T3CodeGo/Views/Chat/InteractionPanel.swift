@@ -98,6 +98,7 @@ struct InteractionPanel: View {
                         editor(edit, current: item)
                     } else if store.local.attempts[.queue(item.id)] == nil {
                         HStack {
+                            SendQueuedMessageButton(store: store, item: item, prefix: "queue")
                             if item.canEdit {
                                 Button("编辑") { store.beginEditing(item) }
                                     .accessibilityIdentifier("queue.edit.\(item.id.rawValue)")
@@ -123,6 +124,7 @@ struct InteractionPanel: View {
     }
 
     private func position(_ item: QueuedMessage) -> String {
+        if item.sendingWhenReady { return "就绪后立即发送" }
         let place = item.position.map { "第 \($0) 位" } ?? "排队中"
         return item.held ? place + " · 已暂停" : place
     }
@@ -227,6 +229,20 @@ struct InlineRequest: View {
 }
 
 @MainActor
+private struct SendQueuedMessageButton: View {
+    @ObservedObject var store: InteractionStore
+    let item: QueuedMessage
+    let prefix: String
+
+    var body: some View {
+        if item.canEdit && !item.sendingWhenReady && store.local.edits[item.id] == nil {
+            Button("立即发送") { store.sendNow(item) }
+                .accessibilityIdentifier(prefix + ".sendNow." + item.id.rawValue)
+        }
+    }
+}
+
+@MainActor
 struct InlineQueue: View {
     @ObservedObject var store: InteractionStore
     let item: QueuedMessage
@@ -239,12 +255,14 @@ struct InlineQueue: View {
         VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: "clock").foregroundColor(theme.warningAmber)
-                Text(item.held ? "排队已暂停" : item.position.map { "排队中 · 第 \($0) 位" } ?? "排队中")
+                if item.sendingWhenReady { Text("就绪后立即发送") }
+                else { Text(item.held ? "排队已暂停" : item.position.map { "排队中 · 第 \($0) 位" } ?? "排队中") }
             }.foregroundColor(theme.textSecondary)
             if store.local.attempts[pending] != nil {
                 InteractionProgress(store: store, id: pending)
             } else if store.canOperate {
                 HStack(spacing: 10) {
+                    SendQueuedMessageButton(store: store, item: item, prefix: "inline")
                     if item.canEdit {
                         Button {
                             if store.local.edits[item.id] == nil { store.beginEditing(item) }
