@@ -6,53 +6,20 @@ struct UserMessageBubble: View {
     let text: String
     let width: CGFloat
     let theme: AppTheme
+    var linkContext: LinkContext = .empty
+    var onOpenURL: ((URL) -> Void)? = nil
 
     var body: some View {
-        let built = MarkdownRendererView.buildPlainLinkedNSAttributed(text, theme: theme, linkContext: .empty)
+        let built = MarkdownRendererView.buildPlainLinkedNSAttributed(text, theme: theme, linkContext: linkContext)
         SelectableRichTextView(
             attributedText: built.attributed, cacheKey: built.cacheKey,
-            maxWidth: max(100, width - 72), shrinkToFitWidth: true, tintColor: UIColor(theme.accent)
+            maxWidth: max(120, width - 44 - 32), shrinkToFitWidth: true, tintColor: UIColor(theme.accent),
+            onOpenURL: onOpenURL
         )
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.userBubble))
         .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-}
-
-/// 控制条保持在详情下方，列表以同一个行 ID 按实测高度差补偿偏移。
-@MainActor
-struct ProcessDisclosure<Details: View>: View {
-    let title: String
-    let expanded: Bool
-    let theme: AppTheme
-    let handle: ChatScrollHandle
-    let identifier: String
-    let toggle: () -> Void
-    @ViewBuilder let details: () -> Details
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if expanded { details() }
-            Button {
-                handle.preserveAnchorOnNextResize()
-                toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "list.bullet")
-                    Text(title)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundColor(theme.textSecondary)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(Text(expanded ? "已展开" : "已折叠"))
-            .accessibilityIdentifier(identifier)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -70,19 +37,26 @@ struct ThreadReaderView: View {
     let workspace: WorkspaceStore
     let address: DeliveryScope
     @ObservedObject var interactions: InteractionStore
+    @ObservedObject var feedback: TurnFeedback
+    let mediaReady: Bool
     let openQueue: () -> Void
     @StateObject private var handle = ChatScrollHandle()
+    @StateObject private var signatureCache = CompletedMessageSignatureCache()
     @State private var measuredWidth: CGFloat?
     @State private var pinned = true
     @State private var newMessages = false
     @State private var expandedGroups = Set<String>()
+    @State private var previewImage: PreviewImagePayload?
+    @State private var sheet: ChatModalSheet?
+    @State private var fileTask: Task<Void, Never>?
+    @State private var fileIssue: String?
     private let inset: CGFloat = 18
 
     private var sessionKey: String { connection.uuidString + "/" + window.threadId.rawValue }
 
     var body: some View {
         VStack(spacing: 0) {
-            if window.rows.isEmpty && (!window.hasMore || cached) && interactions.requests.isEmpty && interactions.queue.isEmpty {
+            if window.rows.allSatisfy(\.isHiddenInChat) && (!window.hasMore || cached) && interactions.requests.isEmpty && interactions.queue.isEmpty && runningSince == nil {
                 Text(cached ? "暂无已缓存的消息" : "发送第一条消息，开始对话")
                     .foregroundColor(theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -129,14 +103,78 @@ struct ThreadReaderView: View {
         .onChange(of: window.rows.last { $0.kind == .assistant || $0.kind == .user }) { message in
             if !pinned && !newMessages && message != nil { newMessages = true }
         }
+        .onChange(of: sessionKey) { _ in
+            signatureCache.clear()
+            expandedGroups.removeAll()
+            newMessages = false
+            pinned = window.position.pinned
+            fileTask?.cancel()
+            fileTask = nil
+            fileIssue = nil
+            sheet = nil
+            previewImage = nil
+        }
+        .onDisappear { fileTask?.cancel() }
+        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(image: $0.image) }
+        .sheet(item: $sheet) { selection in
+            switch selection {
+            case .step(let entry): ProcessStepDetailSheet(entry: entry, theme: theme)
+            case .select(let payload): SelectableTextSheet(payload: payload, theme: theme)
+            case .share(let text): ShareSheet(items: [text])
+            case .table(let payload): FullscreenTableSheet(payload: payload, theme: theme, linkContext: address.chatLinkContext)
+            case .browser(let request): InAppBrowserSheet(request: request, theme: theme)
+            case .file(let file):
+                NavigationView {
+                    FilePreview(file: file.url)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { sheet = nil } } }
+                }.navigationViewStyle(.stack)
+            }
+        }
+        .alert("无法打开文件", isPresented: Binding(get: { fileIssue != nil }, set: { if !$0 { fileIssue = nil } })) {
+            Button("好") { fileIssue = nil }
+        } message: { Text(fileIssue ?? "") }
+    }
+
+    private var runningSince: Date? {
+        guard !cached else { return nil }
+        return window.runStartedAt ?? feedback.awaitingRunSince ?? feedback.sendingSince
+    }
+
+    private func openLink(_ url: URL) {
+        if LinkResolver.isWebURL(url), url.user == nil, url.password == nil {
+            sheet = .browser(BrowserLaunchRequest(url: url))
+            return
+        }
+        guard let path = MarkdownParser.threadFilePath(url), fileTask == nil else { return }
+        fileTask = Task {
+            defer { if !Task.isCancelled { fileTask = nil } }
+            do {
+                let file = try await workspace.download(path: path, in: address)
+                defer { try? FileManager.default.removeItem(at: file) }
+                try Task.checkCancellation()
+                sheet = .file(try LocalPreview(file: file, name: path))
+            } catch {
+                if !Task.isCancelled { fileIssue = (error as? T3Error)?.localizedDescription ?? "请检查连接后再试。" }
+            }
+        }
     }
 
     private var initialAnchor: String? {
-        guard let anchor = window.position.anchor, let index = window.rows.firstIndex(where: { $0.id == anchor }),
-              window.rows[index].isProcessStep else { return window.position.anchor }
+        guard let anchor = window.position.anchor, let index = window.rows.firstIndex(where: { $0.id == anchor }) else { return nil }
+        let row = window.rows[index]
+        if row.isHiddenInChat {
+            return window.rows[index...].first { !$0.isHiddenInChat }?.id
+        }
+        guard row.isProcessStep else { return anchor }
         var first = index
-        while first > 0 && window.rows[first - 1].isProcessStep { first -= 1 }
-        return window.rows[first].id
+        while first > 0 {
+            let previous = window.rows[first - 1]
+            if previous.isHiddenInChat { first -= 1; continue }
+            guard previous.isProcessStep, previous.runId == row.runId else { break }
+            first -= 1
+        }
+        return window.rows[first...index].first { !$0.isHiddenInChat }?.id
     }
 
     private var earlierControl: some View {
@@ -185,40 +223,82 @@ struct ThreadReaderView: View {
                                                 contentSignature: signature.finalize(), estimatedHeight: 44,
                                                 topSpacing: 4, makeView: { AnyView(earlierControl) }))
         }
+        // 检查点仍参与历史游标和快照合并，仅在聊天展示时跳过。
+        let rows = window.rows.contains(where: \.isHiddenInChat) ? window.rows.filter { !$0.isHiddenInChat } : window.rows
+        let running = runningSince
+        let activeID = window.activeRunId?.rawValue
+        let currentUser = window.runUserMessageId.flatMap { userID in
+            rows.lastIndex { $0.kind == .user && $0.messageId == userID && !$0.isInherited }
+        }
+        let currentStep = rows.indices.last { index in
+            let step = rows[index]
+            guard running != nil, activeID != nil, step.isProcessStep, !step.isInherited else { return false }
+            if let id = step.runId { return id == activeID }
+            return currentUser.map { index > $0 } ?? false
+        }
         var index = 0
-        while index < window.rows.count {
+        while index < rows.count {
             let start = index
-            let row = window.rows[start]
+            let row = rows[start]
             index += 1
             var signature = style
             if row.isProcessStep {
-                while index < window.rows.count && window.rows[index].isProcessStep { index += 1 }
-                let steps = Array(window.rows[start..<index])
+                while index < rows.count && rows[index].isProcessStep && rows[index].runId == row.runId {
+                    index += 1
+                }
+                let steps = rows[start..<index]
                 let expanded = expandedGroups.contains(row.id)
+                let live = currentStep.map(steps.indices.contains) == true
+                let status = live ? runningTitle(for: steps.last) : nil
                 signature.combine(expanded)
-                for step in steps { step.hashContent(into: &signature) }
+                signature.combine(status)
+                if live { signature.combine(running) }
+                for step in steps {
+                    let entry = signatureCache.entry(for: step)
+                    signature.combine(entry.digest)
+                    if entry.containsMedia { signature.combine(mediaReady) }
+                }
                 result.append(ChatListRowDescriptor(id: "proc-" + row.id, contentSignature: signature.finalize(),
-                                                    estimatedHeight: expanded ? 110 : 44, topSpacing: 18) {
-                    AnyView(process(id: row.id, steps: steps, expanded: expanded))
+                                                    estimatedHeight: expanded ? min(CGFloat(steps.count) * 34 + 48, 290) : 38,
+                                                    topSpacing: 22) {
+                    AnyView(process(id: row.id, steps: steps, status: status, expanded: expanded))
                 })
             } else {
-                row.hashContent(into: &signature)
+                let entry = signatureCache.entry(for: row)
+                signature.combine(entry.digest)
                 if let id = row.requestId { visibleRequests.insert(id) }
                 if row.kind == .user, let id = row.messageId { visibleMessages.insert(id) }
                 if row.kind == .user || row.requestId != nil { signature.combine(window.interactionRevision) }
                 signature.combine(cached && row.streaming)
-                let followsProcess = start > 0 && window.rows[start - 1].isProcessStep
+                if entry.containsMedia { signature.combine(mediaReady) }
+                let followsProcess = start > 0 && rows[start - 1].isProcessStep
                 result.append(ChatListRowDescriptor(id: "body-" + row.id, contentSignature: signature.finalize(),
-                                                    estimatedHeight: 88, topSpacing: followsProcess ? 6 : 20) {
+                                                    estimatedHeight: entry.height, topSpacing: followsProcess ? 10 : 22) {
                     AnyView(content(row, width: width))
                 })
             }
+        }
+        if let running, currentStep == nil {
+            let status = runningTitle(for: nil)
+            var signature = style
+            signature.combine(status)
+            signature.combine(running)
+            result.append(ChatListRowDescriptor(id: "__streaming_fallback__", contentSignature: signature.finalize(),
+                                                estimatedHeight: 32, topSpacing: 16) {
+                AnyView(HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.7)
+                    RunningStatusLabelView(startedAt: running, status: status, color: theme.textSecondary)
+                        .accessibilityIdentifier("chat.running")
+                    Spacer(minLength: 0)
+                }.padding(.top, 2))
+            })
         }
         // 有些提供方仅在运行投影上返回队列和审批，正文首窗里还没有相应行。
         for item in interactions.queue where item.messageId.map({ !visibleMessages.contains($0) }) ?? true {
             var signature = style
             signature.combine(item.text)
             signature.combine(item.position)
+            signature.combine(mediaReady)
             signature.combine(window.interactionRevision)
             result.append(ChatListRowDescriptor(id: "queued-" + item.id.rawValue, contentSignature: signature.finalize(),
                                                 estimatedHeight: 110, topSpacing: 16) {
@@ -240,15 +320,61 @@ struct ThreadReaderView: View {
         return result
     }
 
-    private func process(id: String, steps: [ReadingItem], expanded: Bool) -> some View {
-        let title = steps.count == 1 ? steps[0].activityName : "\(steps.count) 个步骤"
-        return ProcessDisclosure(title: title, expanded: expanded, theme: theme, handle: handle,
-                                 identifier: "chat.process." + id, toggle: {
-            if expanded { expandedGroups.remove(id) }
-            else { expandedGroups.insert(id) }
-        }) {
-            ForEach(steps) { step in ActivitySummary(item: step, theme: theme) }
+    private func runningTitle(for step: ReadingItem?) -> String {
+        if feedback.stopping { return "正在中断" }
+        if window.runStartedAt == nil && feedback.awaitingRunSince == nil { return "正在发送" }
+        if window.pendingRequests > 0 || window.runStatus == "waiting" { return "等待答复" }
+        if let step, step.activityType != "reasoning", step.status != "completed" { return "正在执行" }
+        if window.rows.last(where: { $0.kind == .assistant })?.streaming == true { return "正在回复" }
+        return "正在思考"
+    }
+
+    private func process(id: String, steps: ArraySlice<ReadingItem>, status: String?, expanded: Bool) -> some View {
+        let reasoning = steps.filter { $0.activityType == "reasoning" }.map(\.text).joined(separator: "\n\n")
+        let tools = steps.filter { $0.activityType != "reasoning" }.map { $0.toolCall(active: status != nil) }
+        let start = steps.first?.startedAt.flatMap(SharedDateFormatters.parseISO8601)
+        let end = steps.last?.completedAt.flatMap(SharedDateFormatters.parseISO8601)
+        let duration = start.flatMap { beginning in end.map { $0.timeIntervalSince(beginning) } }
+        let images = steps.filter { $0.viewedImagePath != nil || $0.outputImageItem != nil }
+        let interrupted = steps.contains { $0.status == "interrupted" || $0.status == "cancelled" }
+        return VStack(alignment: .leading, spacing: 8) {
+            ProcessGroupView(
+                reasoning: reasoning, toolCalls: tools, isStreaming: status != nil,
+                startedAt: runningSince, durationSeconds: duration, runningStatus: status ?? "正在思考",
+                interrupted: interrupted, identifier: "chat.process." + id, isExpanded: expanded, theme: theme,
+                onToggleExpand: {
+                    handle.preserveAnchorOnNextResize()
+                    if expanded { expandedGroups.remove(id) }
+                    else { expandedGroups.insert(id) }
+                }, onInspectEntry: { sheet = .step($0) }
+            )
+            if !images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(images) { step in
+                            if let path = step.viewedImagePath {
+                                toolImage(path, source: .file(path))
+                            } else if let item = step.outputImageItem {
+                                ForEach(0..<(step.outputImageCount ?? 0), id: \.self) { index in
+                                    toolImage("tool:\(item.rawValue)/\(index)", source: .toolOutput(item, index))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private func toolImage(_ key: String, source: ChatImageSource) -> some View {
+        let scope = address.chatLinkContext.cacheScope
+        return AuthenticatedRemoteImageView(
+            urlString: key, theme: theme, cacheScope: scope,
+            loadData: { _ in try await workspace.imageData(source: source, in: address) }, onPreview: preview
+        )
+        .id(scope + key + (mediaReady ? "#online" : "#cache"))
+        .accessibilityLabel("预览工具图片")
+        .accessibilityIdentifier("chat.tool.image")
     }
 
     @ViewBuilder
@@ -262,13 +388,24 @@ struct ThreadReaderView: View {
                 }
             }
         case .assistant:
-            VStack(alignment: .leading, spacing: 5) {
-                MarkdownRendererView(markdown: row.text.isEmpty ? "暂时没有文字内容" : row.text,
-                                     theme: theme, contentWidth: width, isStreaming: row.streaming && !cached)
-                if !row.streaming, !row.text.isEmpty {
-                    MessageActions(text: row.text, theme: theme)
+            VStack(alignment: .leading, spacing: 10) {
+                if let files = row.attachments, !files.isEmpty { attachments(files, alignment: .leading) }
+                if !row.text.isEmpty {
+                    MarkdownRendererView(
+                        markdown: row.text, theme: theme, contentWidth: width, isStreaming: row.streaming && !cached,
+                        linkContext: address.chatLinkContext, mediaReady: mediaReady,
+                        onLoadImageData: { try await workspace.imageData($0, in: address) },
+                        onPreviewImage: preview, onOpenFullscreenTable: { sheet = .table($0) }, onOpenURL: openLink
+                    )
+                    .equatable()
+                    .environment(\.openURL, OpenURLAction { url in openLink(url); return .handled })
+                }
+                if !row.streaming {
+                    MessageActions(text: row.text, timestamp: row.timestamp, theme: theme,
+                                   select: { sheet = .select($0) }, share: { sheet = .share(row.text) })
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .notice:
             Text(row.text).font(.footnote).foregroundColor(theme.textSecondary)
         case .activity:
@@ -280,40 +417,101 @@ struct ThreadReaderView: View {
 
     @ViewBuilder
     private func userMessage(_ text: String, files: [QueuedAttachment], width: CGFloat) -> some View {
-        if !text.isEmpty || files.isEmpty {
-            UserMessageBubble(text: text.isEmpty ? "附件消息" : text, width: width, theme: theme)
+        if !files.isEmpty { attachments(files, alignment: .trailing) }
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            UserMessageBubble(text: text, width: width, theme: theme, linkContext: address.chatLinkContext, onOpenURL: openLink)
         }
-        ForEach(files) { file in
-            AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
+    }
+
+    private func attachments(_ files: [QueuedAttachment], alignment: Alignment) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(files) { file in
+                    if file.isImage {
+                        MessageImageThumbnail(workspace: workspace, scope: address, id: file.id, name: file.name,
+                                              mimeType: file.mimeType, theme: theme, onPreview: preview)
+                            .id(address.chatLinkContext.cacheScope + file.id + (mediaReady ? "#online" : "#cache"))
+                    } else {
+                        AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
+                    }
+                }
+            }
+            .frame(minWidth: measuredWidth ?? 0, alignment: alignment)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func preview(_ image: UIImage) {
+        guard address == workspace.composer.scope else { return }
+        previewImage = PreviewImagePayload(image: image)
+    }
+}
+
+private enum ChatModalSheet: Identifiable {
+    case step(ProcessEntry)
+    case select(FreeTextSelectionPayload)
+    case share(String)
+    case table(FullscreenTablePayload)
+    case browser(BrowserLaunchRequest)
+    case file(LocalPreview)
+
+    var id: String {
+        switch self {
+        case .step(let entry): return entry.id
+        case .select(let text): return text.id.uuidString
+        case .share: return "share"
+        case .table(let table): return table.id.uuidString
+        case .browser(let browser): return browser.id.uuidString
+        case .file(let file): return file.url.absoluteString
         }
     }
 }
 
 private struct MessageActions: View {
     let text: String
+    let timestamp: Date?
     let theme: AppTheme
-    @State private var sharing = false
+    let select: (FreeTextSelectionPayload) -> Void
+    let share: () -> Void
     @State private var copied = false
 
     var body: some View {
-        HStack(spacing: 2) {
-            Button {
-                UIPasteboard.general.string = text
-                Haptic.light()
-                copied = true
-            } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc").frame(width: 40, height: 38) }
-            .accessibilityLabel("复制回复").accessibilityIdentifier("chat.reply.copy")
-            .task(id: copied) {
-                guard copied else { return }
-                do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
-                copied = false
+        HStack(spacing: 15) {
+            Spacer()
+            if !text.isEmpty {
+                Button {
+                    Haptic.light()
+                    UIPasteboard.general.string = text
+                    copied = true
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .foregroundColor(copied ? theme.onlineGreen : theme.textTertiary)
+                }
+                .accessibilityLabel("复制回复").accessibilityIdentifier("chat.reply.copy")
+                .task(id: copied) {
+                    guard copied else { return }
+                    do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+                    copied = false
+                }
+                Button {
+                    Haptic.light()
+                    select(FreeTextSelectionPayload(text: text, title: "自由选择文字"))
+                } label: { Image(systemName: "text.cursor") }
+                .accessibilityLabel("自由选择文字").accessibilityIdentifier("chat.reply.select")
+                Button(action: share) { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("分享回复")
             }
-            Button { sharing = true } label: { Image(systemName: "square.and.arrow.up").frame(width: 40, height: 38) }
-                .accessibilityLabel("分享回复")
+            if let timestamp {
+                Text(ChatMessage(id: "", role: .assistant, timestamp: timestamp).formattedTime)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("chat.reply.time")
+            }
         }
-        .font(.subheadline).foregroundColor(theme.textTertiary)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .sheet(isPresented: $sharing) { ShareSheet(items: [text]) }
+        .buttonStyle(PressScaleButtonStyle())
+        .font(.system(size: 13.5)).foregroundColor(theme.textTertiary)
+        .padding(.top, 2)
     }
 }
 
@@ -347,9 +545,63 @@ private struct ActivitySummary: View {
     }
 }
 
+/// 沿用 HermesGo 的已完成行签名与高度估算。流式行不占用静态缓存。
+private final class CompletedMessageSignatureCache: ObservableObject {
+    struct Entry {
+        let item: ReadingItem
+        let digest: Int
+        let height: CGFloat
+        let containsMedia: Bool
+    }
+
+    private var entries: [String: Entry] = [:]
+    func clear() { entries.removeAll(keepingCapacity: true) }
+
+    func entry(for item: ReadingItem) -> Entry {
+        if !item.streaming, let hit = entries[item.id], hit.item == item { return hit }
+        var signature = Hasher()
+        item.hashContent(into: &signature)
+        let files = item.attachments?.isEmpty == false
+        let media = files || item.viewedImagePath != nil || item.outputImageItem != nil || item.text.contains("![") || item.text.contains("MEDIA:") || item.text.contains("@image:")
+        let lines = max(1, item.text.count / (item.kind == .user ? 20 : 24) + 1)
+        let newlines = item.text.utf8.reduce(0) { $1 == 10 ? $0 + 1 : $0 }
+        let textHeight = CGFloat(lines) * 23 + CGFloat(newlines) * 12
+        let height = max(44, textHeight + (files ? 104 : 0) + (item.streaming ? 0 : 28))
+        let entry = Entry(item: item, digest: signature.finalize(), height: height, containsMedia: media)
+        if !item.streaming {
+            if entries.count >= 450 { clear() }
+            entries[item.id] = entry
+        }
+        return entry
+    }
+}
+
 private extension ReadingItem {
+    var timestamp: Date? {
+        (completedAt ?? updatedAt ?? startedAt).flatMap(SharedDateFormatters.parseISO8601)
+    }
+
+    var isHiddenInChat: Bool {
+        if activityType == "checkpoint" { return true }
+        if activityType == "reasoning" { return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return kind == .assistant && text.isEmpty && attachments?.isEmpty != false
+    }
+
+    func toolCall(active: Bool) -> ToolCallItem {
+        let failed = ["failed", "cancelled", "interrupted"].contains(status ?? "") || (exitCode ?? 0) != 0
+        let executing = active && ["running", "in_progress", "pending"].contains(status ?? "")
+        let duration = startedAt.flatMap(SharedDateFormatters.parseISO8601).flatMap { start in
+            completedAt.flatMap(SharedDateFormatters.parseISO8601).map { max(0, $0.timeIntervalSince(start)) }
+        }
+        let summary = [text, exitCode.map { "退出码 \($0)" }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return ToolCallItem(id: id, name: activityType == "dynamic_tool" ? text : activityType ?? activityName,
+                            argsSummary: text.isEmpty ? activityName : text, rawArgs: "",
+                            status: failed ? .failed : (executing ? .running : .completed),
+                            durationSeconds: duration, summary: summary)
+    }
+
     var isProcessStep: Bool {
-        guard kind == .activity, status != "failed", (exitCode ?? 0) == 0 else { return false }
+        guard kind == .activity else { return false }
         switch activityType {
         case "approval_request", "user_input_request", "error": return false
         default: return true
@@ -364,9 +616,19 @@ private extension ReadingItem {
         signature.combine(decision)
         signature.combine(activityType)
         signature.combine(exitCode)
+        signature.combine(runId)
+        signature.combine(startedAt)
+        signature.combine(completedAt)
+        signature.combine(updatedAt)
+        signature.combine(viewedImagePath)
+        signature.combine(outputImageItem)
+        signature.combine(outputImageCount)
         for item in attachments ?? [] {
             signature.combine(item.id)
             signature.combine(item.name)
+            signature.combine(item.type)
+            signature.combine(item.mimeType)
+            signature.combine(item.sizeBytes)
         }
         signature.combine(streaming)
     }
@@ -407,7 +669,6 @@ private extension ReadingItem {
         case "approval_request": return "审批请求"
         case "user_input_request": return "提问"
         case "todo_list": return "任务清单"
-        case "checkpoint": return "检查点"
         case "error": return "执行错误"
         default: return activityType ?? "工具步骤"
         }

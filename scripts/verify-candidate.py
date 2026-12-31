@@ -12,6 +12,8 @@ import sys
 CAPTURES = {
     'iphone': {
         'testChatPreview': ['standard', 'expanded', 'long'],
+        'testCandidateConversation': ['conversation', 'full-image', 'process', 'reasoning-detail', 'thinking'],
+        'testCandidateChatMarkdown': ['markdown', 'effort'],
         'testCandidatePairingAndOffline': ['pairing', 'offline'],
         'testCandidateWorkspace': ['streaming', 'approval', 'question', 'queue-edit', 'models', 'projects'],
         'testCandidateHomeAndSettings': ['home', 'settings'],
@@ -20,6 +22,7 @@ CAPTURES = {
     'ipad': {
         'testChatPreview': ['standard', 'long'],
         'testCandidateWorkspace': ['streaming', 'approval'],
+        'testCandidateConversation': ['conversation', 'process', 'thinking'],
         'testCandidateKeyboard': ['keyboard'],
     },
 }
@@ -28,8 +31,13 @@ PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandida
 
 
 def capture_methods(lane, focus):
+    chat = {'testCandidateConversation', 'testCandidateChatMarkdown'}
+    if focus == 'chat':
+        if lane == 'iphone':
+            chat.add('testChatPreview')
+        return [method for method in CAPTURES[lane] if method in chat]
     return [method for method in CAPTURES[lane]
-            if focus in ('', 'ui', method) or (focus == 'panels' and method in PANELS)]
+            if focus == method or (focus in ('', 'ui') and method not in chat) or (focus == 'panels' and method in PANELS)]
 
 
 def check_logs(logs):

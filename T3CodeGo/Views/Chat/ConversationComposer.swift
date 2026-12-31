@@ -64,24 +64,51 @@ struct ConversationComposer: View {
                 .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(theme.composerBackground))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(theme.border, lineWidth: 1))
                 if newProject == nil, let usage = workspace.contextUsage {
-                    HStack(spacing: 12) {
-                        if let tools = usage.toolUses {
-                            Label("\(tools) 次工具调用", systemImage: "wrench.and.screwdriver")
+                    HStack(spacing: 10) {
+                        if let tools = usage.toolUses, tools > 0 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "gauge")
+                                    .font(.system(size: 10))
+                                Text("\(tools) 步")
+                                    .font(.system(size: 10.5))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
                         }
-                        Spacer(minLength: 0)
-                        Text("上下文 \(usage.usedTokens) tok")
-                        if let percent = usage.percent {
+
+                        Spacer(minLength: 4)
+
+                        if usage.usedTokens > 0 {
+                            HStack(spacing: 3) {
+                                Image(systemName: "cylinder")
+                                    .font(.system(size: 9.5))
+                                Text("\(SessionUsage.formatTokenCount(Int(clamping: usage.usedTokens))) tok")
+                                    .font(.system(size: 10.5))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if let rawPct = usage.percent {
+                            let pct = min(100, max(0, rawPct))
                             HStack(spacing: 4) {
                                 ZStack {
-                                    Circle().stroke(theme.border, lineWidth: 2)
-                                    Circle().trim(from: 0, to: CGFloat(percent) / 100)
-                                        .stroke(theme.textSecondary, lineWidth: 2).rotationEffect(.degrees(-90))
-                                }.frame(width: 12, height: 12)
-                                Text("\(percent)%")
+                                    Circle()
+                                        .stroke(theme.textTertiary.opacity(0.3), lineWidth: 1.8)
+                                    Circle()
+                                        .trim(from: 0, to: CGFloat(pct) / 100.0)
+                                        .stroke(pct > 80 ? theme.warningAmber : theme.textSecondary, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                }
+                                .frame(width: 11, height: 11)
+                                Text("\(pct)%")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .monospacedDigit()
                             }
                         }
                     }
-                    .font(.caption2).lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, 6)
+                    .foregroundColor(theme.textTertiary)
+                    .padding(.horizontal, 6)
                     .accessibilityIdentifier("composer.context")
                 }
             }
@@ -92,9 +119,10 @@ struct ConversationComposer: View {
         .sheet(item: $page) { page in
             ThreadOptionsView(page: page, workspace: workspace, scope: address, project: newProject, options: $options)
         }
+        .onAppear { workspace.loadModels() }
         .onChange(of: store.draft.text.hasPrefix("/")) { if $0 { workspace.loadModels() } }
         .onChange(of: workspace.livePhase) { phase in
-            if phase == .synchronized && store.draft.text.hasPrefix("/") { workspace.loadModels() }
+            if phase == .synchronized { workspace.loadModels() }
         }
         .onChange(of: limited) { readOnly in
             if readOnly {
@@ -243,7 +271,7 @@ struct ConversationComposer: View {
     private var modelButton: some View {
         Button { page = .models } label: {
             HStack(spacing: 4) {
-                Text(selection?.model ?? "选择模型").lineLimit(1).truncationMode(.middle)
+                Text(selection?.model.split(separator: "/").last.map(String.init) ?? "选择模型").lineLimit(1).truncationMode(.middle)
                 if let effort = reasoningLabel {
                     Text(effort).foregroundColor(.purple).lineLimit(1).layoutPriority(1)
                 }
@@ -255,9 +283,8 @@ struct ConversationComposer: View {
 
     private var reasoningLabel: String? {
         guard let selection else { return nil }
-        if let descriptor = workspace.catalog?.reasoning(for: selection, in: cwd).first,
-           let value = selection.value(for: descriptor.id) {
-            return descriptor.options?.first(where: { $0.id == value })?.label ?? value
+        if let descriptor = workspace.catalog?.reasoning(for: selection, in: cwd).first {
+            return descriptor.selectedChoice(for: selection)?.label
         }
         return selection.value(for: "reasoningEffort") ?? selection.value(for: "reasoning_effort")
     }

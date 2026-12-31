@@ -5,6 +5,37 @@ import SwiftUI
 import T3ClientCore
 import UniformTypeIdentifiers
 
+extension DeliveryScope {
+    // 每次配对分配新的连接 UUID。签票 URL 永远不参与缓存键。
+    var attachmentCacheScope: String { connectionId.uuidString + "/" + environmentId }
+    var chatLinkContext: LinkContext {
+        LinkContext(baseURL: nil, sessionId: threadId.rawValue,
+                    cacheScope: attachmentCacheScope + "/" + threadId.rawValue)
+    }
+}
+
+@MainActor
+struct MessageImageThumbnail: View {
+    let workspace: WorkspaceStore
+    let scope: DeliveryScope
+    let id: String
+    let name: String
+    let mimeType: String?
+    let theme: AppTheme
+    let onPreview: (UIImage) -> Void
+
+    var body: some View {
+        AuthenticatedRemoteImageView(
+            urlString: "attachment:" + id, theme: theme, cacheScope: scope.attachmentCacheScope,
+            loadData: { target in
+                try await workspace.imageData(target, name: name, mimeType: mimeType, in: scope)
+            }, onPreview: onPreview
+        )
+        .accessibilityLabel("预览" + name)
+        .accessibilityIdentifier("chat.thumbnail." + id)
+    }
+}
+
 /// 每个编辑器各持有自己的任务。票据和临时文件不进入草稿，失败后保留当前选取供重试。
 @MainActor
 final class AttachmentTransferStore: ObservableObject {
@@ -85,6 +116,12 @@ final class AttachmentTransferStore: ObservableObject {
                 try limits.validate(info, with: existing)
                 let reference = try await workspace.upload(file, info: info, in: scope, question: question)
                 guard self?.selection == token, !Task.isCancelled else { return }
+                if reference.type == .image {
+                    let key = DiskImageCache.cacheKey(for: scope.attachmentCacheScope + "|attachment:" + reference.id)
+                    if let data = try? Data(contentsOf: file, options: .mappedIfSafe) {
+                        DiskImageCache.shared.storeData(data, forKey: key)
+                    }
+                }
                 self?.source = nil
                 received(reference)
             } catch {
@@ -123,22 +160,53 @@ struct AttachmentTray: View {
     let append: (MessageDispatch.Attachment) -> Void
     let remove: (String) -> Void
     @State private var visible = false
+    @State private var previewImage: PreviewImagePayload?
+    @Environment(\.colorScheme) private var colorScheme
+    private var theme: AppTheme { AppTheme(isDark: colorScheme == .dark) }
 
     var body: some View {
         VStack(spacing: 6) {
-            if !files.isEmpty {
+            if !files.isEmpty || transfer.source != nil {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(files) { item in
-                            HStack(spacing: 2) {
-                                AttachmentLink(workspace: workspace, scope: scope, id: item.id,
-                                               name: item.name, mimeType: item.mimeType)
-                                Button { remove(item.id) } label: {
-                                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
-                                        .frame(width: 32, height: 40)
-                                }.accessibilityLabel("移除" + item.name)
+                            if item.type == .image || item.mimeType.hasPrefix("image/") {
+                                ZStack(alignment: .topTrailing) {
+                                    MessageImageThumbnail(workspace: workspace, scope: scope, id: item.id,
+                                                          name: item.name, mimeType: item.mimeType, theme: theme) {
+                                        previewImage = PreviewImagePayload(image: $0)
+                                    }
+                                    .scaleEffect(2.0 / 3.0).frame(width: 64, height: 64)
+                                    Button { remove(item.id) } label: {
+                                        Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
+                                            .foregroundStyle(.white, .black.opacity(0.58)).frame(width: 26, height: 26)
+                                    }.accessibilityLabel("移除" + item.name)
+                                }
+                            } else {
+                                HStack(spacing: 2) {
+                                    AttachmentLink(workspace: workspace, scope: scope, id: item.id,
+                                                   name: item.name, mimeType: item.mimeType)
+                                    Button { remove(item.id) } label: {
+                                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                                            .frame(width: 32, height: 40)
+                                    }.accessibilityLabel("移除" + item.name)
+                                }
+                                .padding(.leading, 9).background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
                             }
-                            .padding(.leading, 9).background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
+                        }
+                        if case .image(let image) = transfer.source {
+                            Button {
+                                if transfer.error != nil { upload(.image(image)) }
+                            } label: {
+                                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                                    .frame(width: 64, height: 64)
+                                    .overlay(Color.black.opacity(0.45))
+                                    .overlay(Group {
+                                        if transfer.uploading { ProgressView().tint(.white) }
+                                        else { Image(systemName: "arrow.clockwise").foregroundColor(.white) }
+                                    })
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }.disabled(transfer.uploading)
                         }
                     }
                 }
@@ -159,8 +227,12 @@ struct AttachmentTray: View {
             }
         }
         .buttonStyle(.borderless)
+        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(image: $0.image) }
         .onAppear { visible = true }
-        .onDisappear { visible = false; transfer.reset() }
+        .onDisappear {
+            visible = false
+            if previewImage == nil { transfer.reset() }
+        }
         .sheet(item: $transfer.picker) { choice in
             switch choice {
             case .camera: CameraPicker { photo in upload(.image(photo)) }
@@ -236,13 +308,38 @@ struct AttachmentLink: View {
     @State private var preview: LocalPreview?
     @State private var issue: String?
 
+    @Environment(\.colorScheme) private var scheme
+    private var iconName: String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "ppt", "pptx", "key": return "rectangle.on.rectangle.angled"
+        case "pdf": return "doc.richtext.fill"
+        case "doc", "docx", "pages": return "doc.text.fill"
+        case "xls", "xlsx", "csv", "numbers": return "tablecells.fill"
+        case "zip", "tar", "gz", "7z", "rar": return "doc.zipper"
+        case "mp3", "wav", "m4a", "aac", "ogg", "flac": return "waveform"
+        case "mp4", "mov", "mkv", "webm", "avi": return "film.fill"
+        default: return "doc.fill"
+        }
+    }
+
     var body: some View {
+        let theme = AppTheme(isDark: scheme == .dark)
         Button(action: download) {
-            HStack(spacing: 6) {
-                if task != nil { ProgressView().scaleEffect(0.7) }
-                else { Image(systemName: mimeType?.hasPrefix("image/") == true ? "photo" : "doc") }
-                Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 172, alignment: .leading)
-            }.font(.footnote).frame(minHeight: 38)
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.accentSoft)
+                    if task != nil { ProgressView().scaleEffect(0.7) }
+                    else { Image(systemName: iconName).font(.system(size: 15, weight: .semibold)).foregroundColor(theme.accent) }
+                }
+                .frame(width: 34, height: 34)
+                Text(name).font(.system(size: 12.5, weight: .medium)).foregroundColor(theme.textPrimary)
+                    .lineLimit(2).truncationMode(.middle).frame(maxWidth: 136, alignment: .leading)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .frame(minHeight: 54, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.surfaceElevated))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
         }
         .accessibilityLabel("预览" + name)
         .disabled(task != nil)
@@ -275,7 +372,7 @@ struct AttachmentLink: View {
     }
 }
 
-private final class LocalPreview: Identifiable {
+final class LocalPreview: Identifiable {
     let url: URL
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     init(file: URL, name: String) throws {
@@ -288,7 +385,7 @@ private final class LocalPreview: Identifiable {
     deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
-private struct FilePreview: UIViewControllerRepresentable {
+struct FilePreview: UIViewControllerRepresentable {
     let file: URL
     func makeCoordinator() -> Coordinator { Coordinator(file) }
     func makeUIViewController(context: Context) -> QLPreviewController {

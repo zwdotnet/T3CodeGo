@@ -1,5 +1,6 @@
 import AgentAppCore
 import Foundation
+import ImageIO
 import Network
 import SwiftUI
 import T3ClientCore
@@ -8,7 +9,14 @@ import T3ClientCore
 final class WorkspaceStore: ObservableObject {
     @Published private(set) var directory = ConnectionDirectory()
     @Published private(set) var workspace: CachedWorkspace?
-    @Published private(set) var window: ReadingWindow? {
+    private(set) var window: ReadingWindow? {
+        willSet {
+            // 位置变化只记入缓存，滚动经过每一行时不重画侧栏和整份聊天记录。
+            if window?.windowID != newValue?.windowID || window?.slice.sequence != newValue?.slice.sequence ||
+                window?.interactionRevision != newValue?.interactionRevision || window?.historyCursor != newValue?.historyCursor {
+                objectWillChange.send()
+            }
+        }
         didSet {
             guard oldValue?.threadId != window?.threadId else { return }
             let address = active.flatMap { host in window.map { DeliveryScope(profile: host, threadId: $0.threadId) } }
@@ -44,6 +52,10 @@ final class WorkspaceStore: ObservableObject {
     private var session: EnvironmentSession?
     private var loadTask: Task<Void, Never>?
     private var live: LiveWorkspace?
+    private var liveSelection: UUID?
+    private var recentWindows: [DeliveryScope: ReadingWindow] = [:]
+    private var memoryCacheOrder: [DeliveryScope] = []
+    private var prefetch: (scope: DeliveryScope, task: Task<ReadingWindow?, Never>)?
     private var liveTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
     private var checkpointTimer: Task<Void, Never>?
@@ -174,6 +186,7 @@ final class WorkspaceStore: ObservableObject {
         guard !changingConnection else { throw CancellationError() }
         changingConnection = true
         cancelLoad()
+        clearMemoryCache()
         await session?.close()
         session = nil
         // 等待已经进入缓存 actor 的写入结束，以免在移除目录后重新写出旧连接。
@@ -208,41 +221,125 @@ final class WorkspaceStore: ObservableObject {
         load(refreshShell: true, resetHistory: needsNewBoundary)
     }
 
+    // HermesGo ChatTimelineStore 的 16 会话热缓存。仅在同一代授权内使用。
+    private func clearMemoryCache() {
+        prefetch?.task.cancel()
+        prefetch = nil
+        recentWindows.removeAll()
+        memoryCacheOrder.removeAll()
+    }
+
+    private func rememberWindow() {
+        guard let active, let window else { return }
+        let key = DeliveryScope(profile: active, threadId: window.threadId)
+        recentWindows[key] = window
+        memoryCacheOrder.removeAll { $0 == key }
+        memoryCacheOrder.append(key)
+        while memoryCacheOrder.count > 16 {
+            recentWindows[memoryCacheOrder.removeFirst()] = nil
+        }
+    }
+
+    /// 点选时与收抽屉动画并行预读，不提前切换当前显示的会话。
+    func prepareToOpen(_ listing: ThreadListing) {
+        guard let active, !changingConnection, window?.threadId != listing.id, !listing.isSubagent else { return }
+        let key = DeliveryScope(profile: active, threadId: listing.id)
+        if prefetch?.scope == key || recentWindows[key] != nil { return }
+        prefetch?.task.cancel()
+        prefetch = (key, Task { [cache] in
+            guard !Task.isCancelled else { return nil }
+            return await cache.window(for: listing, connection: key.connectionId)
+        })
+    }
+
     func open(_ listing: ThreadListing) {
         guard var selected = workspace, !changingConnection,
               let current = selected.snapshot.thread(listing.id), !current.isSubagent,
               current.projectId == listing.projectId else { return }
         if window?.threadId == listing.id, !needsNewBoundary { return }
+        if window?.threadId != listing.id { rememberWindow() }
         selected.projectId = listing.projectId
         selected.threadId = listing.id
         #if DEBUG && targetEnvironment(simulator)
         if session == nil, let update = samples[listing.id] {
             workspace = selected
-            window = nil
+            window = active.flatMap { recentWindows[DeliveryScope(profile: $0, threadId: listing.id)] }
             receive(update)
             return
         }
         #endif
+        if let active, let source = live, !networkWasDown, !suspended, !offline,
+           livePhase == .synchronized || liveSelection != nil, window?.threadId != listing.id {
+            switchThread(current, selected: selected, profile: active, source: source)
+            return
+        }
         load(refreshShell: false, selection: selected, resetHistory: window?.threadId == listing.id && needsNewBoundary)
     }
 
-    private func cancelLoad() {
+    private func switchThread(_ target: ThreadListing, selected: CachedWorkspace, profile: ConnectionProfile, source: LiveWorkspace) {
+        let key = DeliveryScope(profile: profile, threadId: target.id)
+        let prepared = prefetch?.scope == key ? prefetch?.task : nil
+        if prepared == nil { prefetch?.task.cancel() }
+        prefetch = nil
+        cancelLoad(keepChannel: true)
+        let request = generation
+        liveSelection = request
+        workspace = selected
+        let hit = recentWindows.removeValue(forKey: key)
+        memoryCacheOrder.removeAll { $0 == key }
+        window = hit?.projectId == target.projectId ? hit : nil
+        cachedWindow = window != nil
+        loading = true
+        issue = nil
+        shellChanged = true
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            if window == nil {
+                let restored: ReadingWindow?
+                if let prepared { restored = await prepared.value }
+                else { restored = await cache.window(for: target, connection: profile.id) }
+                guard generation == request, !Task.isCancelled else { return }
+                if let restored, restored.projectId == target.projectId {
+                    window = restored
+                    cachedWindow = true
+                }
+            }
+            guard generation == request, !Task.isCancelled else { return }
+            writeCheckpoint()
+            do {
+                try await source.openThread(target, selectionID: request, restoring: window?.restorationSlice)
+            } catch {
+                guard generation == request, !Task.isCancelled else { return }
+                // 切换途中原 socket 已掉线，沿用冷启动的重新鉴权路径。
+                load(refreshShell: true)
+            }
+        }
+    }
+
+    private func cancelLoad(keepChannel: Bool = false) {
         writeCheckpoint()
         modelTask?.cancel()
         modelTask = nil
         loadingModels = false
         modelIssue = nil
-        catalog = nil
+        if !keepChannel { catalog = nil }
         contextUsage = nil
         composer.disconnect(offline: networkWasDown)
         interactions.disconnect()
         generation = UUID()
         loadTask?.cancel()
         loadTask = nil
-        liveTask?.cancel()
-        liveTask = nil
-        live = nil
-        livePhase = nil
+        if keepChannel {
+            livePhase = .connecting
+        } else {
+            liveTask?.cancel()
+            liveTask = nil
+            live = nil
+            liveSelection = nil
+            livePhase = nil
+            prefetch?.task.cancel()
+            prefetch = nil
+        }
         historyTask?.cancel()
         historyTask = nil
         loadingHistory = false
@@ -343,13 +440,14 @@ final class WorkspaceStore: ObservableObject {
         liveTask = Task { [weak self] in
             do {
                 try await source.run { [weak self] update in
-                    guard let self, self.generation == request, self.active?.id == id else { return }
+                    guard let self, self.live === source, self.active?.id == id,
+                          self.liveSelection == update.selectionID else { return }
                     self.receive(update)
                 }
             } catch is CancellationError {
                 return
             } catch {
-                guard let self, self.generation == request else { return }
+                guard let self, self.live === source, self.active?.id == id else { return }
                 await self.failed(error as? T3Error ?? .liveProtocol, for: id)
             }
         }
@@ -357,11 +455,25 @@ final class WorkspaceStore: ObservableObject {
 
     private func receive(_ update: LiveUpdate) {
         guard let previous = workspace else { return }
+        if let target = update.openingThreadId {
+            guard target == previous.threadId else { return }
+            if previous.snapshot.snapshotSequence != update.shell.snapshotSequence {
+                workspace = CachedWorkspace(snapshot: update.shell, projectId: previous.projectId, threadId: target)
+                shellChanged = true
+            }
+            if update.phase == .reconnecting {
+                offline = true
+                access = nil
+                livePhase = .reconnecting
+            }
+            return
+        }
         if let timeline = update.timeline {
             guard timeline.threadId == previous.threadId,
                   update.shell.thread(timeline.threadId)?.projectId == timeline.projectId else { return }
         }
         let disconnected = networkWasDown || update.phase == .reconnecting
+        if loading { loading = false }
         let nextAccess = disconnected ? nil : update.access
         let usage = disconnected ? nil : update.timeline?.contextUsage(in: update.shell)
         if usage != contextUsage { contextUsage = usage }
@@ -387,7 +499,8 @@ final class WorkspaceStore: ObservableObject {
         if let timeline = update.timeline {
             if changedBoundary || window?.slice.sequence != timeline.sequence ||
                 window?.interactionRevision != timeline.interactionRevision {
-                window = ReadingWindow(timeline: timeline, position: window?.position ?? .bottom)
+                let prior = window?.threadId == timeline.threadId ? window : nil
+                window = ReadingWindow(timeline: timeline, position: prior?.position ?? .bottom, previous: prior)
                 windowChanged = true
             }
             if !disconnected, update.phase == .synchronized, let active, let live, let nextAccess {
@@ -495,6 +608,7 @@ final class WorkspaceStore: ObservableObject {
             offline = true
         case .readDenied, .environmentChanged, .sessionExpired, .sessionRevoked, .sessionChanged,
              .keychain, .proofRejected, .redirect, .unsupportedVersion:
+            clearMemoryCache()
             access = nil
             workspace = nil
             window = nil
@@ -577,5 +691,45 @@ extension WorkspaceStore {
             try? FileManager.default.removeItem(at: local)
             throw error
         }
+    }
+
+    func download(path: String, in scope: DeliveryScope) async throws -> URL {
+        guard let live, livePhase == .synchronized, scope == composer.scope else { throw T3Error.network }
+        let request = generation
+        let file = try await live.download(path: path, scope: scope, inline: false)
+        do {
+            try check(request)
+            return file
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    func imageData(_ raw: String, name: String? = nil, mimeType: String? = nil,
+                   in scope: DeliveryScope) async throws -> Data {
+        try await imageData(source: ChatImageSource(raw), name: name, mimeType: mimeType, in: scope)
+    }
+
+    func imageData(source: ChatImageSource, name: String? = nil, mimeType: String? = nil,
+                   in scope: DeliveryScope) async throws -> Data {
+        guard let live, livePhase == .synchronized, let profile = active,
+              scope == DeliveryScope(profile: profile, threadId: scope.threadId) else { throw T3Error.network }
+        let request = generation
+        let bytes: Data
+        #if DEBUG && targetEnvironment(simulator)
+        if session == nil, samples[scope.threadId] != nil, SimulatorCapture.requested == .conversation {
+            bytes = try SimulatorCapture.image(source)
+        } else {
+            bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)
+        }
+        #else
+        bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)
+        #endif
+        try check(request)
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+            throw T3Error.attachmentUnsupported
+        }
+        return bytes
     }
 }

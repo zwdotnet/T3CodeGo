@@ -126,6 +126,7 @@ public struct ThreadMessage: Decodable, Sendable {
     public let runId: String?
     public let text: String
     public let streaming: Bool
+    let createdAt: String?
     let updatedAt: String?
     let attachments: [QueuedAttachment]?
     let context: Context?
@@ -143,6 +144,38 @@ public struct ProjectedTurnItem: Decodable, Sendable {
     public let sourceThreadId: ThreadID
     public let sourceItemId: TurnItemID
     public let item: TurnItem
+}
+
+/// 和主机按同样的顺序计算图片索引。原始工具输出和 base64 正文不进入时间线或本地缓存。
+private struct ToolOutputImages: Decodable {
+    private struct Part: Decodable {
+        private enum Keys: String, CodingKey { case type, mimeType, data, source, media_type }
+        let image: Bool
+
+        init(from decoder: Decoder) throws {
+            guard let part = try? decoder.container(keyedBy: Keys.self),
+                  (try? part.decode(String.self, forKey: .type)) == "image" else {
+                image = false
+                return
+            }
+            if let source = try? part.nestedContainer(keyedBy: Keys.self, forKey: .source),
+               (try? source.decode(String.self, forKey: .type)) == "base64" {
+                image = source.contains(.data) && (try? source.decode(String.self, forKey: .media_type))?.hasPrefix("image/") == true
+            } else {
+                image = part.contains(.data) && (try? part.decode(String.self, forKey: .mimeType))?.hasPrefix("image/") == true
+            }
+        }
+    }
+    private struct Output: Decodable { let content: [Part] }
+    let count: Int
+
+    init(from decoder: Decoder) throws {
+        let parts: [Part]
+        if let output = try? Output(from: decoder) { parts = output.content }
+        else if let array = try? [Part](from: decoder) { parts = array }
+        else { parts = [try Part(from: decoder)] }
+        count = parts.lazy.filter(\.image).prefix(8).count
+    }
 }
 
 public struct TurnItem: Decodable, Sendable {
@@ -165,11 +198,18 @@ public struct TurnItem: Decodable, Sendable {
     let subagentId: String?
     let inputIntent: String?
     let attachments: [QueuedAttachment]?
+    let textOmitted: Bool
+    let startedAt: String?
+    let completedAt: String?
+    let updatedAt: String?
+    let viewedImagePath: String?
+    let outputImageCount: Int
 
     private enum CodingKeys: CodingKey {
         case id, threadId, type, messageId, text, title, status, streaming, exitCode
         case message, markdown, input, description, fileName, prompt, summary, toolName, pattern
         case ordinal, runId, requestId, subagentId, inputIntent, progress, result, questions, steps, attachments
+        case textOmitted, startedAt, completedAt, updatedAt, viewedImagePath, output
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,15 +223,26 @@ public struct TurnItem: Decodable, Sendable {
         requestForm = try RequestForm.Candidate(from: decoder).form
         subagentId = try fields.decodeIfPresent(String.self, forKey: .subagentId)
         inputIntent = try fields.decodeIfPresent(String.self, forKey: .inputIntent)
-        attachments = type == "user_message" ? try fields.decodeIfPresent([QueuedAttachment].self, forKey: .attachments) : nil
+        startedAt = try fields.decodeIfPresent(String.self, forKey: .startedAt)
+        completedAt = try fields.decodeIfPresent(String.self, forKey: .completedAt)
+        updatedAt = try fields.decodeIfPresent(String.self, forKey: .updatedAt)
+        textOmitted = try fields.decodeIfPresent(Bool.self, forKey: .textOmitted) ?? false
+        viewedImagePath = try fields.decodeIfPresent(String.self, forKey: .viewedImagePath)
+        if type == "dynamic_tool", viewedImagePath == nil {
+            outputImageCount = try fields.decodeIfPresent(ToolOutputImages.self, forKey: .output)?.count ?? 0
+        } else {
+            outputImageCount = 0
+        }
         title = try fields.decodeIfPresent(String.self, forKey: .title)
         status = try fields.decodeIfPresent(String.self, forKey: .status)
         streaming = try fields.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
         exitCode = type == "command_execution" ? try fields.decodeIfPresent(Int.self, forKey: .exitCode) : nil
         if type == "user_message" || type == "assistant_message" {
             messageId = try fields.decode(MessageID.self, forKey: .messageId)
+            attachments = try fields.decodeIfPresent([QueuedAttachment].self, forKey: .attachments)
         } else {
             messageId = nil
+            attachments = nil
         }
         switch type {
         case "user_message", "assistant_message":

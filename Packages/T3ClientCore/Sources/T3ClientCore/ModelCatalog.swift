@@ -77,11 +77,24 @@ public struct ModelCatalog: Decodable, Sendable {
         public let id: String
         public let label: String
         public let options: [Choice]?
+        private let currentValue: ThreadListing.Model.Option.Value?
         private let type: String
         private let role: String?
         var isReasoning: Bool {
             type == "select" && options?.isEmpty == false &&
                 (role == "reasoning" || (role == nil && ["reasoningEffort", "reasoning_effort", "effort"].contains(id)))
+        }
+
+        /// 与桌面端相同，优先本会话显式值，再取提供方当前值和标记的默认档位。
+        public func selectedChoice(for selection: ThreadListing.Model) -> Choice? {
+            guard let options else { return nil }
+            if let explicit = selection.value(for: id), let match = options.first(where: { $0.id == explicit }) {
+                return match
+            }
+            if case .text(let current) = currentValue, let match = options.first(where: { $0.id == current }) {
+                return match
+            }
+            return options.first { $0.isDefault == true } ?? (options.count == 1 ? options.first : nil)
         }
     }
 

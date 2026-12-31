@@ -1,10 +1,16 @@
 import Foundation
 
 public struct QueuedAttachment: Codable, Equatable, Identifiable, Sendable {
+    public let type: String?
     public let id: String
     public let name: String
     public let sizeBytes: UInt64?
     public let mimeType: String?
+
+    public var isImage: Bool {
+        if type == "image" || mimeType?.lowercased().hasPrefix("image/") == true { return true }
+        return ["png", "jpeg", "jpg", "webp", "gif", "heic", "heif", "bmp", "tiff"].contains((name as NSString).pathExtension.lowercased())
+    }
 }
 
 public struct QueuedMessage: Identifiable, Equatable, Sendable {

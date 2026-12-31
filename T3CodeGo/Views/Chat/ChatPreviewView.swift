@@ -95,16 +95,12 @@ struct ChatPreviewView: View {
     }
 
     private func process(id: String, steps: [String], expanded: Bool) -> some View {
-        ProcessDisclosure(title: "\(steps.count) 个步骤", expanded: expanded, theme: theme,
-                          handle: handle, identifier: "chat.process", toggle: { expandedID = expanded ? nil : id }) {
-            ForEach(steps, id: \.self) { step in
-                HStack {
-                    Image(systemName: "checkmark.circle").accessibilityHidden(true)
-                    Text(step)
-                }
-                .font(.subheadline)
-                .foregroundColor(theme.textSecondary)
-            }
-        }
+        ProcessGroupView(reasoning: steps.first ?? "", toolCalls: steps.dropFirst().enumerated().map { index, step in
+            ToolCallItem(id: "\(id)-\(index)", name: "read", argsSummary: step, rawArgs: "", status: .completed, summary: step)
+        }, isStreaming: false, durationSeconds: 4, identifier: "chat.process", isExpanded: expanded,
+        theme: theme, onToggleExpand: {
+            handle.preserveAnchorOnNextResize()
+            expandedID = expanded ? nil : id
+        })
     }
 }

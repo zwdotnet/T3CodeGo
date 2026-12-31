@@ -16,7 +16,7 @@ if [[ "$candidate" == true ]]; then
         exit 2
     fi
     case "$lane:$focus" in
-        *:|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
+        *:|*:chat|device:build|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
         *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
     esac
     if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
@@ -61,6 +61,9 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == chat ]]; then
+            package_test+=(--filter ChatPresentationTests)
+            expected=4
         elif [[ -n "$focus" ]]; then
             package_test+=(--filter "M6Tests/$focus$")
             expected=1
@@ -223,7 +226,7 @@ if [[ "$candidate" == true ]]; then
         sample_ui_stall &
         launch_sampler=$!
     fi
-    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
+    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == chat || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
         suites=(T3CodeGoUITests)
     elif [[ -n "$focus" ]]; then
         suites=(T3CodeGoTests)
@@ -250,7 +253,7 @@ for suite in "${suites[@]}"; do
                         -only-testing:T3CodeGoTests/ComposerInputTests/testNativeMultilineHeightAndTextAfterWidthChange)
         else
             selected="candidate-ui-$lane"
-            if [[ "$focus" == panels ]]; then selected="candidate-panels-$lane"; fi
+            if [[ "$focus" == panels || ( "$focus" == chat && "$lane" == ipad ) ]]; then selected="candidate-panels-$lane"; fi
             methods=$(python3 scripts/verify-candidate.py "$lane" --methods "$focus")
             selections=()
             while IFS= read -r method; do
@@ -305,7 +308,7 @@ done
 if [[ "$candidate" == true ]]; then
     trap - EXIT
     collect_candidate
-    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
+    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$focus" == chat && "$lane" == ipad ) || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
 fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then

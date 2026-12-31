@@ -87,7 +87,7 @@ final class T3CodeGoUITests: XCTestCase {
         let process = app.buttons["chat.process.1:ttool"]
         waitForTap(process)
         process.tap()
-        XCTAssertTrue(app.staticTexts["swift build"].waitForExistence(timeout: 6))
+        waitForTap(app.buttons["chat.step.1:ttool"])
         if !app.buttons["chat.code.copy"].isHittable { app.collectionViews["chat.timeline"].swipeDown() }
         waitForTap(app.buttons["chat.code.copy"])
         capture(device + "-streaming")
@@ -279,6 +279,92 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateConversation() {
+        executionTimeAllowance = 420
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "conversation"
+        app.launch()
+        let draft = app.buttons["chat.thumbnail.draft"]
+        XCTAssertTrue(draft.waitForExistence(timeout: 90))
+        let image = app.buttons["chat.markdown.image"]
+        let list = app.collectionViews["chat.timeline"]
+        let output = app.buttons["chat.thumbnail.output"]
+        waitForTap(image)
+        XCTAssertTrue(app.staticTexts["chat.reply.time"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["chat.process.1:tcheckpoint"].exists)
+        capture(device + "-conversation")
+        if !pad {
+            image.tap()
+            let close = app.buttons["chat.image.close"]
+            waitForTap(close)
+            capture("iphone-full-image")
+            close.tap()
+        }
+        let input = app.buttons["chat.thumbnail.input"]
+        if !input.isHittable { list.swipeDown() }
+        waitForTap(input)
+        waitForTap(output)
+        let process = app.buttons["chat.process.1:tthink"]
+        waitForTap(process)
+        process.tap()
+        let step = app.buttons["chat.step.__reasoning__"]
+        waitForTap(step)
+        capture(device + "-process")
+        if !pad {
+            step.tap()
+            let done = app.buttons["chat.step.close"]
+            waitForTap(done)
+            capture("iphone-reasoning-detail")
+            done.tap()
+        }
+        let drawer = app.buttons["navigation.drawer"]
+        if !pad { waitForTap(drawer); drawer.tap() }
+        let other = app.buttons["thread.t2"]
+        waitForTap(other)
+        other.tap()
+        let feedback = app.staticTexts["chat.running"]
+        XCTAssertTrue(feedback.waitForExistence(timeout: 20))
+        XCTAssertTrue(feedback.label.contains("正在思考"))
+        waitForTap(app.buttons["composer.interrupt"])
+        XCTAssertFalse(draft.exists)
+        capture(device + "-thinking")
+        if !pad { drawer.tap() }
+        let original = app.buttons["thread.t"]
+        waitForTap(original)
+        original.tap()
+        waitForTap(draft)
+        XCTAssertTrue(output.waitForExistence(timeout: 10))
+        XCTAssertFalse(feedback.exists)
+    }
+
+    @MainActor
+    func testCandidateChatMarkdown() {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        executionTimeAllowance = 240
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "typography"
+        app.launch()
+        let body = textView(in: app, containing: "renderPanorama")
+        XCTAssertTrue(body.waitForExistence(timeout: 90))
+        XCTAssertFalse((body.value as? String ?? "").contains("**"))
+        capture("iphone-markdown")
+        let model = app.buttons["composer.model"]
+        waitForTap(model)
+        model.tap()
+        let effort = app.buttons["options.reasoning"]
+        waitForTap(effort)
+        XCTAssertEqual(effort.value as? String, "中")
+        effort.tap()
+        waitForTap(app.buttons["低"].firstMatch)
+        XCTAssertFalse(app.buttons["提供方默认"].exists)
+        capture("iphone-effort")
+    }
+
+    @MainActor
     func testChatPreview() {
         // Intel 模拟器首次启动较慢，单独给长对话的交互和位置测量留出时间。
         executionTimeAllowance = 420
@@ -401,7 +487,7 @@ final class T3CodeGoUITests: XCTestCase {
         let body = textView(in: app, containing: "按 ID 去重")
         waitForTap(toggle)
         waitForTap(body)
-        let step = app.staticTexts["比对相邻两页的 ID"]
+        let step = app.buttons["chat.step.__reasoning__"]
         for expanding in [true, false] {
             let before = toggle.frame.minY
             let bodyBefore = body.frame.minY

@@ -41,6 +41,8 @@ struct ReadingWindow {
     let slice: TimelineSlice
     let runStatus: String?
     let runUserMessageId: MessageID?
+    let activeRunId: RunID?
+    let runStartedAt: Date?
     let pendingRequests: Int
     let interactionRevision: UInt64
     var position: ReadingPosition
@@ -57,17 +59,24 @@ struct ReadingWindow {
         self.init(timeline: ThreadTimeline(snapshot: snapshot), position: position)
     }
 
-    init(timeline: ThreadTimeline, position: ReadingPosition) {
+    init(timeline: ThreadTimeline, position: ReadingPosition, previous: ReadingWindow? = nil) {
         windowID = timeline.windowID
         threadId = timeline.threadId
         projectId = timeline.projectId
         rows = timeline.rows
-        fetchedAt = Date()
+        let receivedAt = Date()
+        fetchedAt = receivedAt
         historyCursor = timeline.historyCursor
         hasMore = timeline.hasMore
         slice = timeline.slice(limit: LocalCacheDatabase.maxCachedMessagesPerSession)
         runStatus = timeline.runStatus
         runUserMessageId = timeline.runUserMessageId
+        let active = timeline.activeRunId
+        activeRunId = active
+        let sameRun = previous?.threadId == timeline.threadId && previous?.activeRunId == active
+        let serverStart = timeline.runStartedAt.flatMap(SharedDateFormatters.parseISO8601)
+        let priorStart = sameRun ? previous?.runStartedAt : nil
+        runStartedAt = active == nil ? nil : serverStart ?? priorStart ?? receivedAt
         pendingRequests = timeline.pendingRequestCount
         interactionRevision = timeline.interactionRevision
         self.position = position.valid(in: rows)
@@ -84,6 +93,8 @@ struct ReadingWindow {
         hasMore = state.hasMoreRemote
         runStatus = nil
         runUserMessageId = nil
+        activeRunId = nil
+        runStartedAt = nil
         pendingRequests = 0
         interactionRevision = 0
         position = ReadingPosition(pinned: state.isPinnedToBottom, anchor: state.anchorMessageId).valid(in: rows)

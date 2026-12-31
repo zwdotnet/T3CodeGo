@@ -10,6 +10,25 @@ protocol ConversationCommands: Sendable {
 
 extension LiveWorkspace: ConversationCommands {}
 
+/// 聊天列表只订阅发送与中断状态，输入法每次修改草稿不触发列表重绘。
+@MainActor
+final class TurnFeedback: ObservableObject {
+    @Published var sendingSince: Date?
+    @Published private(set) var awaitingRunSince: Date?
+
+    // shell 与线程订阅分别抵达，消息已确认而运行尚未到达时仍要有反馈。
+    func track(_ timeline: ThreadTimeline?, listing: ThreadListing? = nil) {
+        let active = ["preparing", "starting", "running", "waiting"]
+        let shellActive = listing?.activeRunId != nil || active.contains(listing?.status ?? "") ||
+            active.contains(listing?.activityRunStatus ?? "")
+        let streaming = timeline?.rows.last { !$0.isInherited && ($0.kind == .assistant || $0.kind == .user) }?.streaming == true
+        let awaiting = timeline?.activeRunId == nil && (shellActive || streaming)
+        if awaiting && awaitingRunSince == nil { awaitingRunSince = sendingSince ?? Date() }
+        if !awaiting && awaitingRunSince != nil { awaitingRunSince = nil }
+    }
+    @Published var stopping = false
+}
+
 /// 输入变化只刷新输入栏。磁盘队列在切换线程后继续提交，网络动作随当前选择失效。
 @MainActor
 final class ComposerStore: ObservableObject {
@@ -30,7 +49,12 @@ final class ComposerStore: ObservableObject {
     @Published private(set) var retryable: MessageID?
     @Published private(set) var delivered: MessageID?
     @Published private(set) var interruptible: RunID?
-    @Published private(set) var interrupting: RunID?
+    @Published private(set) var interrupting: RunID? {
+        didSet {
+            if (interrupting != nil) != feedback.stopping { feedback.stopping = interrupting != nil }
+        }
+    }
+    let feedback = TurnFeedback()
     @Published private(set) var issue: T3Error?
     @Published private(set) var storageIssue = false
 
@@ -75,6 +99,8 @@ final class ComposerStore: ObservableObject {
     }
 
     func disconnect(offline: Bool = false) {
+        feedback.track(nil)
+        if feedback.sendingSince != nil { feedback.sendingSince = nil }
         generation = UUID()
         sendTask?.cancel()
         checkTask?.cancel()
@@ -99,6 +125,8 @@ final class ComposerStore: ObservableObject {
         self.channel = channel
         window = timeline.windowID
         let controls = timeline.controls(in: shell)
+        feedback.track(timeline, listing: shell.thread(address.threadId))
+        if controls.activeRunId != nil, feedback.sendingSince != nil { feedback.sendingSince = nil }
         let next: Availability
         if !canOperate { next = .readOnly }
         else if controls.archived { next = .archived }
@@ -248,6 +276,7 @@ final class ComposerStore: ObservableObject {
 
     private func commit(in scope: DeliveryScope, after run: RunID?) {
         committing = true
+        if run == nil { feedback.sendingSince = Date() }
         issue = nil
         let value = draft
         let token = selection
@@ -262,11 +291,15 @@ final class ComposerStore: ObservableObject {
                 pending.append(command)
                 committing = false
                 storageIssue = false
-                guard generation == request, interruptible == run, canDispatch(command) else { return }
+                guard generation == request, interruptible == run, canDispatch(command) else {
+                    feedback.sendingSince = nil
+                    return
+                }
                 send(command, in: scope)
             } catch {
                 guard selection == token else { return }
                 committing = false
+                feedback.sendingSince = nil
                 storageIssue = true
             }
         }
@@ -291,6 +324,7 @@ final class ComposerStore: ObservableObject {
         retryable = nil
         submitted.remove(id)
         sending = id
+        if command.dispatchMode.type == .startImmediately && feedback.sendingSince == nil { feedback.sendingSince = Date() }
         sendTask = Task { [weak self] in
             do {
                 let result = try await channel.dispatch(command, scope: address, windowID: window)
@@ -303,6 +337,7 @@ final class ComposerStore: ObservableObject {
             } catch {
                 guard let self, self.generation == request, self.sending == id else { return }
                 self.sending = nil
+                self.feedback.sendingSince = nil
                 self.failed(error)
             }
         }
@@ -339,6 +374,7 @@ final class ComposerStore: ObservableObject {
         guard cleaning.insert(id).inserted else { return }
         observed.insert(id)
         if sending == id { sending = nil; sendTask?.cancel() }
+        if feedback.sendingSince != nil { feedback.sendingSince = nil }
         if checking == id { checking = nil; checkTask?.cancel() }
         if retryable == id { retryable = nil }
         submitted.remove(id)

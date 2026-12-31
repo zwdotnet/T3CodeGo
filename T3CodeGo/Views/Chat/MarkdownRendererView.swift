@@ -49,6 +49,7 @@ struct MarkdownRendererView: View, Equatable {
     var contentWidth: CGFloat = max(280, UIScreen.main.bounds.width - 36)
     var isStreaming: Bool = false
     var linkContext: LinkContext = .empty
+    var mediaReady = true
     var onLoadImageData: ((String) async throws -> Data)? = nil
     var onPreviewImage: ((UIImage) -> Void)? = nil
     var onOpenFullscreenTable: ((FullscreenTablePayload) -> Void)? = nil
@@ -63,12 +64,20 @@ struct MarkdownRendererView: View, Equatable {
             && abs(lhs.contentWidth - rhs.contentWidth) < 0.5
             && lhs.isStreaming == rhs.isStreaming
             && lhs.linkContext == rhs.linkContext
+            && lhs.mediaReady == rhs.mediaReady
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
         let c = NSCache<NSString, CachedMarkdownBlocks>()
         c.countLimit = 250
         return c
+    }()
+
+    private static let proseCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.countLimit = 240
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
     }()
 
     private static let inlineCache: NSCache<NSString, CachedInlineAttr> = {
@@ -314,7 +323,6 @@ struct MarkdownRendererView: View, Equatable {
     }
 
     private func buildCoalescedProseNSAttributed(_ runBlocks: [MarkdownBlock]) -> (attributed: NSAttributedString, cacheKey: String) {
-        let result = NSMutableAttributedString()
         var keyHasher = Hasher()
         keyHasher.combine("prose")
         keyHasher.combine(theme.isDark)
@@ -324,7 +332,12 @@ struct MarkdownRendererView: View, Equatable {
         keyHasher.combine(linkContext.baseURL?.absoluteString)
         keyHasher.combine(linkContext.profileName)
         keyHasher.combine(linkContext.sessionId)
+        keyHasher.combine(linkContext.cacheScope)
+        keyHasher.combine(runBlocks)
+        let key = "prose|\(keyHasher.finalize())"
+        if let cached = Self.proseCache.object(forKey: key as NSString) { return (cached, key) }
 
+        let result = NSMutableAttributedString()
         let textPrimaryUI = UIColor(theme.textPrimary)
         let textSecondaryUI = UIColor(theme.textSecondary)
         let textTertiaryUI = UIColor(theme.textTertiary)
@@ -336,8 +349,6 @@ struct MarkdownRendererView: View, Equatable {
             let blockAttr: NSMutableAttributedString
             switch block {
             case .heading(_, let level, let text):
-                keyHasher.combine("h\(level)")
-                keyHasher.combine(text)
                 let baseSize: CGFloat = level == 1 ? 22 : (level == 2 ? 19.5 : (level == 3 ? 17 : 16))
                 let weight: UIFont.Weight = level <= 2 ? .bold : .semibold
                 let para = NSMutableParagraphStyle()
@@ -355,8 +366,6 @@ struct MarkdownRendererView: View, Equatable {
                 )
 
             case .paragraph(_, let text):
-                keyHasher.combine("p")
-                keyHasher.combine(text)
                 let para = NSMutableParagraphStyle()
                 para.lineSpacing = theme.lineSpacing(6.5)
                 para.paragraphSpacingBefore = spacingBefore
@@ -372,8 +381,6 @@ struct MarkdownRendererView: View, Equatable {
                 )
 
             case .bulletItem(_, let indent, let text):
-                keyHasher.combine("b\(indent)")
-                keyHasher.combine(text)
                 let lead = CGFloat(min(indent, 3)) * 18 + 2
                 let tabLoc = lead + 15
                 let para = NSMutableParagraphStyle()
@@ -402,8 +409,6 @@ struct MarkdownRendererView: View, Equatable {
                 ))
 
             case .numberedItem(_, let indent, let numberStr, let text):
-                keyHasher.combine("n\(indent)\(numberStr)")
-                keyHasher.combine(text)
                 let lead = CGFloat(min(indent, 3)) * 18
                 let tabLoc = lead + max(22, CGFloat(numberStr.count) * 9 + 8)
                 let para = NSMutableParagraphStyle()
@@ -446,8 +451,9 @@ struct MarkdownRendererView: View, Equatable {
             result.append(blockAttr)
         }
 
-        let sig = "prose|\(keyHasher.finalize())|\(result.length)"
-        return (NSAttributedString(attributedString: result), sig)
+        let attributed = NSAttributedString(attributedString: result)
+        Self.proseCache.setObject(attributed, forKey: key as NSString, cost: result.length * 8)
+        return (attributed, key)
     }
 
     private func buildSingleInlineNSAttributed(
@@ -528,8 +534,8 @@ struct MarkdownRendererView: View, Equatable {
 
         let out = NSMutableAttributedString()
         for run in parsed.runs {
-            let segment = String(parsed[run.range].characters)
-            guard !segment.isEmpty else { continue }
+            let rawSegment = String(parsed[run.range].characters)
+            guard !rawSegment.isEmpty else { continue }
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: baseFont,
                 .foregroundColor: textColor,
@@ -538,7 +544,7 @@ struct MarkdownRendererView: View, Equatable {
             if let intent = run.inlinePresentationIntent {
                 if intent.contains(.code) {
                     attrs[.font] = codeFont
-                    attrs[.backgroundColor] = codeBg
+                    attrs[SelectableRichTextView.inlineCodeBackgroundAttributeKey] = codeBg
                 } else {
                     let isBold = intent.contains(.stronglyEmphasized)
                     let isItalic = intent.contains(.emphasized)
@@ -554,12 +560,21 @@ struct MarkdownRendererView: View, Equatable {
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
             }
+            let displaySegment: String
             if let url = run.link {
                 attrs[.foregroundColor] = linkColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 attrs[SelectableRichTextView.customLinkAttributeKey] = url
+                let lowerSeg = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowerSeg.hasPrefix("@file:") || lowerSeg.hasPrefix("media:/") {
+                    displaySegment = MarkdownParser.displayFilenameForFileRef(rawSegment)
+                } else {
+                    displaySegment = rawSegment
+                }
+            } else {
+                displaySegment = rawSegment
             }
-            out.append(NSAttributedString(string: segment, attributes: attrs))
+            out.append(NSAttributedString(string: displaySegment, attributes: attrs))
         }
         return out
     }
@@ -577,7 +592,9 @@ struct MarkdownRendererView: View, Equatable {
         let linkColor = UIColor(theme.accent)
 
         let out = NSMutableAttributedString()
-        if raw.contains("://") || raw.localizedCaseInsensitiveContains("MEDIA:/") {
+        if raw.contains("://")
+            || raw.localizedCaseInsensitiveContains("MEDIA:/")
+            || raw.localizedCaseInsensitiveContains("@file:") {
             var attr = AttributedString(raw)
             MarkdownParser.applyBareURLDetection(&attr, linkContext: linkContext)
             for run in attr.runs {
@@ -588,12 +605,21 @@ struct MarkdownRendererView: View, Equatable {
                     .foregroundColor: textColor,
                     .paragraphStyle: para
                 ]
+                let displaySeg: String
                 if let url = run.link {
                     attrs[.foregroundColor] = linkColor
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                     attrs[SelectableRichTextView.customLinkAttributeKey] = url
+                    let lowerSeg = seg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if lowerSeg.hasPrefix("@file:") || lowerSeg.hasPrefix("media:/") {
+                        displaySeg = MarkdownParser.displayFilenameForFileRef(seg)
+                    } else {
+                        displaySeg = seg
+                    }
+                } else {
+                    displaySeg = seg
                 }
-                out.append(NSAttributedString(string: seg, attributes: attrs))
+                out.append(NSAttributedString(string: displaySeg, attributes: attrs))
             }
         } else {
             out.append(NSAttributedString(string: raw, attributes: [
@@ -611,6 +637,7 @@ struct MarkdownRendererView: View, Equatable {
         h.combine(theme.typography.oledDarkWeightStepDown)
         h.combine(linkContext.baseURL?.absoluteString)
         h.combine(raw)
+        h.combine(out.string)
         return (NSAttributedString(attributedString: out), "ub|\(h.finalize())|\(out.length)")
     }
 
@@ -631,7 +658,7 @@ struct MarkdownRendererView: View, Equatable {
             if prev.isList { base = 10 }
             else if case .heading = prev { base = 10 }
             else { base = 12 }
-        case .codeBlock, .table, .image:
+        case .codeBlock, .table, .image, .fileAttachment:
             if case .heading = prev { base = 10 }
             else { base = 14 }
         case .blockquote:
@@ -648,6 +675,8 @@ struct MarkdownRendererView: View, Equatable {
             } else if case .codeBlock = prev {
                 base = 14
             } else if case .image = prev {
+                base = 12
+            } else if case .fileAttachment = prev {
                 base = 12
             } else {
                 base = 14
@@ -749,7 +778,7 @@ struct MarkdownRendererView: View, Equatable {
                 .fixedSize(horizontal: false, vertical: true)
 
         case .image(_, let alt, let rawURL):
-            let resolvedURL = LinkResolver.resolve(rawURL, context: linkContext)?.absoluteString ?? rawURL
+            let resolvedURL = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
             VStack(alignment: .leading, spacing: 6) {
                 if let loader = onLoadImageData {
                     AuthenticatedRemoteImageView(
@@ -762,6 +791,9 @@ struct MarkdownRendererView: View, Equatable {
                             onPreviewImage?(img)
                         }
                     )
+                    .id(linkContext.cacheScope + resolvedURL + (mediaReady ? "#online" : "#cache"))
+                    .accessibilityLabel(alt.isEmpty ? "预览图片" : alt)
+                    .accessibilityIdentifier("chat.markdown.image")
                 }
                 if !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(alt)
@@ -771,6 +803,9 @@ struct MarkdownRendererView: View, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .fileAttachment(_, let rawRef, let filePath):
+            fileAttachmentCardView(rawRef: rawRef, filePath: filePath)
 
         case .codeBlock(let id, let language, let code):
             VStack(alignment: .leading, spacing: 0) {
@@ -869,6 +904,114 @@ struct MarkdownRendererView: View, Equatable {
                 .fill(theme.divider)
                 .frame(height: 0.8)
                 .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func fileAttachmentCardView(rawRef: String, filePath: String) -> some View {
+        let nsPath = filePath as NSString
+        let resolvedName = MarkdownParser.displayFilenameForFileRef(rawRef)
+        let filename = resolvedName.isEmpty
+            ? (nsPath.lastPathComponent.isEmpty ? filePath : nsPath.lastPathComponent)
+            : resolvedName
+        let dirPath = nsPath.deletingLastPathComponent
+        let ext = nsPath.pathExtension.lowercased()
+        let (iconName, badgeColor) = Self.fileIconAndColor(forExtension: ext, accent: theme.accent)
+
+        return Button {
+            Haptic.light()
+            if let resolved = MarkdownParser.linkTarget(rawRef, context: linkContext) {
+                onOpenURL?(resolved)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(badgeColor.opacity(theme.isDark ? 0.18 : 0.12))
+                    Image(systemName: iconName)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(badgeColor)
+                }
+                .frame(width: 40, height: 40)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(filename)
+                        .font(theme.font(14.5, weight: .semibold, scalable: false))
+                        .foregroundColor(theme.textPrimary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        if !ext.isEmpty {
+                            Text(ext.uppercased())
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(badgeColor)
+                        }
+                        if !dirPath.isEmpty && dirPath != "." && dirPath != "/" {
+                            Text(dirPath)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundColor(theme.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(theme.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(theme.border, lineWidth: 0.8)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressScaleButtonStyle(pressedScale: 0.985))
+        .contextMenu {
+            Button {
+                if let resolved = MarkdownParser.linkTarget(rawRef, context: linkContext) {
+                    onOpenURL?(resolved)
+                }
+            } label: {
+                Label("下载文件", systemImage: "arrow.down.circle")
+            }
+            Button {
+                UIPasteboard.general.string = filePath
+            } label: {
+                Label("复制路径", systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private static func fileIconAndColor(forExtension ext: String, accent: Color) -> (String, Color) {
+        switch ext {
+        case "ppt", "pptx", "key":
+            return ("rectangle.on.rectangle.angled", Color(hex: 0xF97316))
+        case "pdf":
+            return ("doc.richtext.fill", Color(hex: 0xEF4444))
+        case "doc", "docx", "pages", "rtf":
+            return ("doc.text.fill", Color(hex: 0x3B82F6))
+        case "xls", "xlsx", "csv", "numbers":
+            return ("tablecells.fill", Color(hex: 0x10B981))
+        case "zip", "tar", "gz", "tgz", "7z", "rar":
+            return ("doc.zipper", Color(hex: 0x8B5CF6))
+        case "mp3", "wav", "m4a", "aac", "ogg", "flac":
+            return ("waveform", Color(hex: 0xEC4899))
+        case "mp4", "mov", "mkv", "webm", "avi":
+            return ("film.fill", Color(hex: 0x6366F1))
+        case "md", "txt", "json", "yaml", "yml", "xml", "log", "py", "swift", "js", "ts", "sh":
+            return ("doc.plaintext.fill", accent)
+        default:
+            return ("doc.fill", accent)
         }
     }
 

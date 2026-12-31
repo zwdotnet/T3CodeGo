@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "Packages/AgentAppCore"
-TREE = "e5b05c932f2360c1ebd8a20ec8d082a2c23b415b"
+TREE = "20f20b710741679c54994eafd480e1632211a023"
 FIXTURES = Path("Packages/T3ClientCore/Tests/T3ClientCoreTests/Fixtures")
 
 

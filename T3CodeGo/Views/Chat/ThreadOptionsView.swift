@@ -90,24 +90,26 @@ struct ThreadOptionsView: View {
             }
             if let catalog = workspace.catalog, let selection {
                 ForEach(catalog.reasoning(for: selection, in: cwd)) { descriptor in
+                    let selected = descriptor.selectedChoice(for: selection)
                     Menu {
-                        Button("提供方默认") { apply(.model(selection.setting(descriptor, to: nil))) }
                         ForEach(descriptor.options ?? []) { choice in
                             Button { apply(.model(selection.setting(descriptor, to: choice.id))) } label: {
-                                if selection.value(for: descriptor.id) == choice.id { Label(choice.label, systemImage: "checkmark") }
+                                if selected?.id == choice.id { Label(choice.label, systemImage: "checkmark") }
                                 else { Text(choice.label) }
                             }
+                            .accessibilityAddTraits(selected?.id == choice.id ? .isSelected : [])
                         }
                     } label: {
                         HStack {
                             Text("推理强度").foregroundColor(.primary)
                             Spacer()
-                            let value = selection.value(for: descriptor.id)
-                            Text(descriptor.options?.first(where: { $0.id == value })?.label ?? value ?? "提供方默认")
+                            Text(selected?.label ?? "未指定")
                             Image(systemName: "chevron.up.chevron.down").font(.caption)
                         }
                     }
-                    .disabled(!writable).accessibilityIdentifier("options.reasoning")
+                    .disabled(!writable)
+                    .accessibilityValue(selected?.label ?? "未指定")
+                    .accessibilityIdentifier("options.reasoning")
                 }
             }
             TextField("搜索模型或提供方", text: $query).textInputAutocapitalization(.never).disableAutocorrection(true)

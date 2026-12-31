@@ -1,11 +1,12 @@
 #if DEBUG && targetEnvironment(simulator)
 import AgentAppCore
 import Foundation
+import UIKit
 @testable import T3ClientCore
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline
+    case pairing, connected, offline, conversation, typography
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -30,22 +31,35 @@ enum SimulatorCapture: String {
         let profile = ConnectionProfile(id: UUID(), baseURL: try PairingLink(Self.sampleLink()).baseURL,
                                         environmentId: "studio", label: "工作室电脑", serverVersion: "0.1.18",
                                         requestedAccess: .interactive)
-        let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data(Self.shell.utf8))
-        let snapshot = try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(Self.thread.utf8))
+        let chat = self == .conversation || self == .typography
+        let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data((chat ? Self.chatShell : Self.shell).utf8))
+        let source: String
+        switch self {
+        case .conversation: source = Self.conversationThread
+        case .typography: source = Self.typographyThread
+        default: source = Self.thread
+        }
+        let snapshot = try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(source.utf8))
         var timeline = ThreadTimeline(snapshot: snapshot)
         try timeline.apply(.synchronized)
         let scope = DeliveryScope(profile: profile, threadId: timeline.threadId)
         if self == .offline {
             _ = try await delivery.enqueue(MessageDraft(version: 1, text: "请保留已有的阅读位置。"), in: scope)
         }
-        try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
+        if self == .conversation {
+            let file = MessageDispatch.Attachment(type: .image, id: "draft", name: "草稿.png", mimeType: "image/png", sizeBytes: 512)
+            try await delivery.save(MessageDraft(version: 2, text: "", attachments: [file]), in: scope)
+        } else if !chat {
+            try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
+        }
         var access = SessionAccess(canOperate: true, kind: .dpop)
         access.uploads = UploadLimits(images: true, files: 52_428_800, questions: true)
         let models = try JSONDecoder().decode(ModelCatalog.self, from: Data(Self.catalog.utf8))
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
                                 access: self == .offline ? nil : access,
                                 shell: shell, timeline: timeline, loadingHistory: false, historyIssue: nil)
-        var second = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(Self.empty.utf8)))
+        let next = chat ? Self.thinking : Self.empty
+        var second = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(next.utf8)))
         try second.apply(.synchronized)
         let other = LiveUpdate(phase: .synchronized, access: access, shell: shell, timeline: second,
                                loadingHistory: false, historyIssue: nil)
@@ -73,6 +87,86 @@ enum SimulatorCapture: String {
         }
     }
 
+    // 只替换隔离场景中的下载结果，解码、缓存、缩略图和全屏操作走聊天页原有路径。
+    @MainActor
+    static func image(_ source: ChatImageSource) throws -> Data {
+        let color: UIColor
+        var width: CGFloat = 160
+        switch source {
+        case .attachment("draft"): color = .systemOrange
+        case .attachment("input"): color = .systemTeal
+        case .attachment("output"): color = .systemIndigo
+        case .file("D:/demo files/山景 (2).png"):
+            width = 640
+            color = .systemBlue
+        default: throw T3Error.attachmentUnsupported
+        }
+        let size = CGSize(width: width, height: 160)
+        return UIGraphicsImageRenderer(size: size).pngData { context in
+            color.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.systemYellow.setFill()
+            UIBezierPath(ovalIn: CGRect(x: width * 0.7, y: 24, width: 30, height: 30)).fill()
+            let ridge = UIBezierPath()
+            ridge.move(to: CGPoint(x: 0, y: 123))
+            ridge.addLine(to: CGPoint(x: width * 0.33, y: 44))
+            ridge.addLine(to: CGPoint(x: width * 0.72, y: 120))
+            ridge.addLine(to: CGPoint(x: width, y: 72))
+            ridge.addLine(to: CGPoint(x: width, y: 160))
+            ridge.addLine(to: CGPoint(x: 0, y: 160))
+            UIColor.white.withAlphaComponent(0.68).setFill()
+            ridge.fill()
+        }
+    }
+
+    private static let chatShell = #"""
+    {"snapshotSequence":20,"projects":[{"id":"p","title":"图像工作室","workspaceRoot":"/workspace/Studio"}],
+     "threads":[
+        {"id":"t","projectId":"p","title":"山景插画","status":"idle","updatedAt":"2026-08-01T07:30:00Z",
+         "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}},
+        {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-08-01T07:31:00Z",
+         "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}}],
+     "archivedThreads":[]}
+    """#
+
+    private static let conversationThread = #"""
+    {"snapshotSequence":20,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":5,
+     "projection":{"thread":{"id":"t","projectId":"p","title":"山景插画"},"messages":[],
+      "runs":[{"id":"r","threadId":"t","ordinal":1,"status":"completed","userMessageId":"m"}],
+      "visibleTurnItems":[
+        {"position":0,"visibility":"local","sourceThreadId":"t","sourceItemId":"u",
+         "item":{"id":"u","threadId":"t","runId":"r","type":"user_message","messageId":"m","text":"把山景改成横幅，再导出方图。",
+          "attachments":[{"type":"image","id":"input","name":"山景.png","mimeType":"image/png"}]}},
+        {"position":1,"visibility":"local","sourceThreadId":"t","sourceItemId":"think",
+         "item":{"id":"think","threadId":"t","runId":"r","type":"reasoning","startedAt":"2026-08-01T07:30:01Z",
+          "status":"completed","text":"保留山脊的轮廓，向两侧延伸天空。方图突出前景和太阳。"}},
+        {"position":2,"visibility":"local","sourceThreadId":"t","sourceItemId":"tool",
+         "item":{"id":"tool","threadId":"t","runId":"r","type":"command_execution","input":"render --panorama",
+          "completedAt":"2026-08-01T07:30:06Z","status":"completed"}},
+        {"position":3,"visibility":"local","sourceThreadId":"t","sourceItemId":"reply",
+         "item":{"id":"reply","threadId":"t","runId":"r","type":"assistant_message","messageId":"a",
+          "completedAt":"2026-08-01T07:30:07Z","text":"**横幅** 已导出。\n\n![山景横幅](/D:/demo%20files/山景 (2).png)",
+          "attachments":[{"type":"image","id":"output","name":"方图.png","mimeType":"image/png"}]}},
+        {"position":4,"visibility":"local","sourceThreadId":"t","sourceItemId":"checkpoint",
+         "item":{"id":"checkpoint","threadId":"t","type":"checkpoint","title":"检查点"}}]}}
+    """#
+
+    private static let thinking = #"""
+    {"snapshotSequence":21,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":1,
+     "projection":{"thread":{"id":"t2","projectId":"p","title":"整理色板"},
+      "runs":[{"id":"r2","threadId":"t2","ordinal":1,"status":"running","userMessageId":"m2"}],
+      "messages":[{"id":"m2","threadId":"t2","role":"user","runId":"r2","text":"帮我整理一份春季色板。","streaming":false}],
+      "visibleTurnItems":[]}}
+    """#
+
+    private static let typographyThread = #"""
+    {"snapshotSequence":22,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":2,
+     "projection":{"thread":{"id":"t","projectId":"p","title":"山景插画"},"visibleTurnItems":[],
+      "messages":[{"id":"u","threadId":"t","role":"user","text":"说明这组插画的导出参数。","streaming":false},
+        {"id":"a","threadId":"t","role":"assistant","updatedAt":"2026-08-01T07:34:00Z","streaming":false,
+         "text":"### 画布与导出\n\n1. **横幅尺寸**\n   - 使用 `renderPanorama(width: 1920, height: 480)`，固定山脊的高度，保持**浅色区域**留白。\n   - **颜色配置**：`display_p3` 与 `sRGB` 各导出一份。\n2. **方图预览**\n   - 输出到 `previews/landscape_thumbnail_blue_sky_v2.png`，缩略图宽度为 **320 点**。\n   - 运行 `export --preset square --scale 2`，再核对 [导出说明](/D:/demo/notes.md)。\n\n> 建议先看缩略图，再检查原图的边缘。"}]}}
+    """#
+
     private static let empty = #"""
     {"snapshotSequence":20,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":0,
      "projection":{"thread":{"id":"t2","projectId":"p","title":"适配深色模式"},
@@ -84,7 +178,7 @@ enum SimulatorCapture: String {
       "supportedRuntimeModes":["approval-required","auto-accept-edits","auto","full-access"],
       "showInteractionModeToggle":true,"slashCommands":[{"name":"review","description":"审查当前改动"}],
       "models":[{"slug":"studio-code","name":"Studio Code","isDefault":true,"capabilities":{"optionDescriptors":[
-        {"id":"reasoningEffort","role":"reasoning","label":"推理强度","type":"select",
+        {"id":"reasoningEffort","role":"reasoning","label":"推理强度","type":"select","currentValue":"medium",
          "options":[{"id":"low","label":"低"},{"id":"medium","label":"中"},{"id":"high","label":"高"}]}]}},
         {"slug":"studio-mini","name":"Studio Mini"}]}]}
     """#

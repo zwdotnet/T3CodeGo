@@ -1,13 +1,41 @@
 import AgentAppCore
 import Foundation
+import T3ClientCore
 
 extension MarkdownParser {
     private static let cjkBoldRegex = try? NSRegularExpression(pattern: #"\*\*([^\*\n]+?)\*\*"#)
     private static let brRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
-    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)"#)
-    private static let bareURLRegex = try? NSRegularExpression(pattern: #"(?:https?://|(?i:MEDIA):/)[^\s<>()\[\]'"，。！？；：、]+"#)
-
+    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"(?<!!)\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)"#)
+    /// Matches `https://...`, `http://...`, `MEDIA:/...`, and `@file:...` (including balanced parentheses
+    /// like `(6)`, balanced brackets like `[终稿]`, and quoted `@file:"/path with spaces/a (1).pptx"`).
+    private static let bareURLRegex = try? NSRegularExpression(
+        pattern: #"(?:(?i:@file):"[^"\n]+"|(?:https?://|(?i:MEDIA):/|(?i:@file):)(?:[^\s<>'"，。！？；：、()\[\]]+|\([^\s<>'"，。！？；：、()]*\)|\[[^\s<>'"，。！？；：、\[\]]*\])+)"#
+    )
     // MARK: - Inline Normalization & Parsing
+
+    /// 文件链接在 App 内携带路径，用户点击时按当前会话签票。绝不交给手机的文件系统。
+    static func linkTarget(_ raw: String, context: LinkContext) -> URL? {
+        let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = target.lowercased()
+        guard context.sessionId != nil, !target.hasPrefix("//"),
+              target.hasPrefix("/") || target.hasPrefix("./") || target.hasPrefix("../") || target.hasPrefix("~/") ||
+              target.dropFirst().hasPrefix(":/") || target.dropFirst().hasPrefix(":\\") ||
+              ["media:", "file://", "@file:", "@image:", "sandbox:"].contains(where: lower.hasPrefix) else {
+            return LinkResolver.resolve(target, context: context)
+        }
+        var components = URLComponents()
+        components.scheme = "t3file"
+        components.host = "thread"
+        components.queryItems = [URLQueryItem(name: "path", value: target)]
+        return components.url
+    }
+
+    static func threadFilePath(_ url: URL) -> String? {
+        guard url.scheme == "t3file", url.host == "thread",
+              let target = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "path" })?.value,
+              case .file(let path) = try? ChatImageSource(target) else { return nil }
+        return path
+    }
 
     static func replaceLineBreaks(_ input: String) -> String {
         guard input.contains("<"), let regex = brRegex else { return input }
@@ -32,7 +60,7 @@ extension MarkdownParser {
             return (run.range, url)
         }
         for (range, url) in existingLinks {
-            if let resolved = LinkResolver.resolve(url.absoluteString, context: linkContext) {
+            if let resolved = linkTarget(url.absoluteString, context: linkContext) {
                 attr[range].link = resolved
             }
         }
@@ -53,8 +81,9 @@ extension MarkdownParser {
             guard match.numberOfRanges == 3 else { continue }
             let urlRange = match.range(at: 2)
             let rawTarget = ns.substring(with: urlRange)
-            if let resolved = LinkResolver.resolve(rawTarget, context: linkContext) {
-                let replacement = resolved.absoluteString
+            if let resolved = linkTarget(rawTarget, context: linkContext) {
+                let replacement = resolved.absoluteString.replacingOccurrences(of: "(", with: "%28")
+                    .replacingOccurrences(of: ")", with: "%29")
                 if replacement != rawTarget {
                     mutable.replaceCharacters(in: urlRange, with: replacement)
                 }
@@ -63,17 +92,19 @@ extension MarkdownParser {
         return mutable as String
     }
 
-    /// Auto-linkifies bare `http://`, `https://`, and `MEDIA:/...` strings outside code spans.
+    /// Auto-linkifies bare `http://`, `https://`, `MEDIA:/...`, and `@file:...` strings outside code spans.
     static func applyBareURLDetection(_ attr: inout AttributedString, linkContext: LinkContext) {
         let plain = String(attr.characters)
-        guard plain.contains("://") || plain.localizedCaseInsensitiveContains("media:/"),
+        guard plain.contains("://")
+            || plain.localizedCaseInsensitiveContains("media:/")
+            || plain.localizedCaseInsensitiveContains("@file:"),
               let regex = bareURLRegex else { return }
         let ns = plain as NSString
         let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
         for match in matches {
             guard let strRange = Range(match.range, in: plain) else { continue }
             let rawCandidate = String(plain[strRange])
-            guard let resolved = LinkResolver.resolve(rawCandidate, context: linkContext) else { continue }
+            guard let resolved = linkTarget(rawCandidate, context: linkContext) else { continue }
             var trimmedLen = rawCandidate.count
             while trimmedLen > 0 {
                 let sub = String(rawCandidate.prefix(trimmedLen))
@@ -182,12 +213,14 @@ extension MarkdownParser {
             let attrFullEnd = attr.index(attr.startIndex, offsetByCharacters: fullEndOff)
             let attrInnerStart = attr.index(attr.startIndex, offsetByCharacters: innerStartOff)
             let attrInnerEnd = attr.index(attr.startIndex, offsetByCharacters: innerEndOff)
-            let isCode = attr[attrFullStart..<attrFullEnd].runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }
-            if isCode { continue }
+            let delimiters = [attrFullStart..<attrInnerStart, attrInnerEnd..<attrFullEnd]
+            if delimiters.contains(where: { attr[$0].inlinePresentationIntent?.contains(.code) == true }) { continue }
             var inner = AttributedString(attr[attrInnerStart..<attrInnerEnd])
-            var intent = inner.inlinePresentationIntent ?? []
-            intent.insert(.stronglyEmphasized)
-            inner.inlinePresentationIntent = intent
+            for run in inner.runs {
+                var intent = run.inlinePresentationIntent ?? []
+                intent.insert(.stronglyEmphasized)
+                inner[run.range].inlinePresentationIntent = intent
+            }
             attr.replaceSubrange(attrFullStart..<attrFullEnd, with: inner)
         }
     }

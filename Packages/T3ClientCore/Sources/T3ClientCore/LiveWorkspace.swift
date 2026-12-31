@@ -9,6 +9,8 @@ public struct LiveUpdate: Sendable {
     public let timeline: ThreadTimeline?
     public let loadingHistory: Bool
     public let historyIssue: T3Error?
+    public internal(set) var selectionID: UUID?
+    public internal(set) var openingThreadId: ThreadID?
 }
 
 public actor LiveWorkspace {
@@ -16,6 +18,13 @@ public actor LiveWorkspace {
     private let connect: @Sendable (SocketUpgrade) throws -> any RPCSocket
     private var shell: ShellSnapshot
     private var timeline: ThreadTimeline?
+    private struct OpeningThread {
+        let id: ThreadID
+        let projectId: ProjectID
+        let saved: TimelineSlice?
+    }
+    private var opening: OpeningThread?
+    private var selectionID: UUID?
     private var routes = RPCSubscriptions()
     private var socket: (any RPCSocket)?
     private var access: SessionAccess?
@@ -111,16 +120,41 @@ public actor LiveWorkspace {
         socket?.close()
     }
 
+    /// 同一台电脑只更换线程订阅。省略 afterSequence 让服务器在这条流上给出首窗和同步标记。
+    /// 先注销旧路由再发送 Interrupt，即使 A→B→A 的迟到包也不会进入新窗口。
+    public func openThread(_ thread: ThreadListing, selectionID: UUID, restoring saved: TimelineSlice?) async throws {
+        try Task.checkCancellation()
+        guard let channel = socket, access != nil, terminalError == nil, shellCaughtUp,
+              phase != .reconnecting else { throw T3Error.network }
+        guard let listed = shell.thread(thread.id), !listed.isSubagent, listed.projectId == thread.projectId else {
+            throw T3Error.threadUnavailable
+        }
+        let cancel = try routes.cancel(.thread)
+        let subscribe = try routes.start(.thread, SubscribeThread(threadId: thread.id))
+        let connection = epoch
+        self.selectionID = selectionID
+        opening = OpeningThread(id: thread.id, projectId: thread.projectId, saved: saved)
+        timeline = nil
+        historyRequest = nil
+        historyIssue = nil
+        phase = .connecting
+        queuePublication()
+        if let cancel { try await channel.send(cancel) }
+        guard connection == epoch, self.selectionID == selectionID else { return }
+        try await channel.send(subscribe)
+    }
+
     private func refreshSnapshots() async throws {
         let fresh = try await session.shell()
         var replacement: ThreadTimeline?
-        if let timeline, let listing = fresh.snapshot.thread(timeline.threadId) {
+        if let id = opening?.id ?? timeline?.threadId, let listing = fresh.snapshot.thread(id) {
             let bounded = try await session.thread(listing)
-            replacement = ThreadTimeline(snapshot: bounded.snapshot)
+            replacement = ThreadTimeline(snapshot: bounded.snapshot, restoring: opening?.saved)
         }
         try Task.checkCancellation()
         shell = fresh.snapshot
         timeline = replacement
+        opening = nil
         historyIssue = nil
     }
 
@@ -150,6 +184,8 @@ public actor LiveWorkspace {
             if let timeline {
                 let subscription = SubscribeThread(threadId: timeline.threadId, afterSequence: timeline.sequence)
                 try await channel.send(routes.start(.thread, subscription))
+            } else if let opening {
+                try await channel.send(routes.start(.thread, SubscribeThread(threadId: opening.id)))
             }
             queuePublication()
             while true {
@@ -240,7 +276,9 @@ public actor LiveWorkspace {
                 }
             }
             shell = next
-            if let current = timeline, shell.thread(current.threadId)?.projectId != current.projectId {
+            if let currentID = opening?.id ?? timeline?.threadId,
+               shell.thread(currentID)?.projectId != (opening?.projectId ?? timeline?.projectId) {
+                opening = nil
                 timeline = nil
                 historyRequest = nil
                 historyIssue = nil
@@ -248,15 +286,26 @@ public actor LiveWorkspace {
             }
         case .thread(let id, let values):
             requestID = id
-            guard var next = timeline else { throw T3Error.liveProtocol }
-            for value in values { try next.apply(value) }
+            var next: ThreadTimeline
+            if let opening {
+                guard case .snapshot(let snapshot) = values.first,
+                      snapshot.projection.thread.id == opening.id,
+                      snapshot.projection.thread.projectId == opening.projectId else { throw T3Error.liveProtocol }
+                next = ThreadTimeline(snapshot: snapshot, restoring: opening.saved)
+                for value in values.dropFirst() { try next.apply(value) }
+                self.opening = nil
+            } else {
+                guard let current = timeline else { throw T3Error.liveProtocol }
+                next = current
+                for value in values { try next.apply(value) }
+            }
             if next.windowID != timeline?.windowID {
                 historyRequest = nil
                 historyIssue = nil
             }
             timeline = next
         }
-        if shellCaughtUp && (timeline?.synchronized ?? true) {
+        if shellCaughtUp && opening == nil && (timeline?.synchronized ?? true) {
             phase = .synchronized
             failures = 0
         } else { phase = .connecting }
@@ -314,7 +363,8 @@ public actor LiveWorkspace {
     private func publish() async {
         publishTask = nil
         let update = LiveUpdate(phase: phase, access: access, shell: shell, timeline: timeline,
-                                loadingHistory: historyRequest != nil, historyIssue: historyIssue)
+                                loadingHistory: historyRequest != nil, historyIssue: historyIssue,
+                                selectionID: selectionID, openingThreadId: opening?.id)
         await sink?(update)
     }
 }
@@ -611,10 +661,25 @@ extension LiveWorkspace {
 
     public func download(id: String, name: String, mimeType: String?) async throws -> URL {
         guard AttachmentTicket.validID(id) else { throw T3Error.attachmentExpired }
-        let connection = epoch
         let resource = ReadAttachment.Resource(attachmentId: id, fileName: name, mimeType: mimeType)
-        let reply = try await transmit(ReadAttachment(resource: resource), id: CommandID(UUID().uuidString)!,
-                                       connection: connection)
+        return try await download(ReadAttachment(resource: resource))
+    }
+
+    public func download(path: String, scope: DeliveryScope, inline: Bool) async throws -> URL {
+        guard scope == DeliveryScope(profile: session.profile, threadId: scope.threadId),
+              timeline?.threadId == scope.threadId else { throw T3Error.threadMismatch }
+        let request = try ReadThreadFile(threadId: scope.threadId, path: path, download: !inline)
+        let file = try await download(request)
+        guard timeline?.threadId == scope.threadId else {
+            try? FileManager.default.removeItem(at: file)
+            throw T3Error.threadMismatch
+        }
+        return file
+    }
+
+    private func download<Request: RPCPayload>(_ request: Request) async throws -> URL {
+        let connection = epoch
+        let reply = try await transmit(request, id: CommandID(UUID().uuidString)!, connection: connection)
         guard case .ticket(let ticket) = reply, epoch == connection else { throw T3Error.invalidResponse }
         let file = try await AttachmentTransfer.download(ticket, base: session.profile.baseURL)
         guard epoch == connection, access != nil else {
@@ -622,6 +687,35 @@ extension LiveWorkspace {
             throw T3Error.sessionChanged
         }
         return file
+    }
+
+    public func imageData(_ source: ChatImageSource, name: String?, mimeType: String?, scope: DeliveryScope) async throws -> Data {
+        guard scope == DeliveryScope(profile: session.profile, threadId: scope.threadId) else { throw T3Error.sessionChanged }
+        try Task.checkCancellation()
+        let file: URL
+        switch source {
+        case .attachment(let id):
+            guard AttachmentTicket.validID(id) else { throw T3Error.attachmentExpired }
+            let resource = ReadAttachment.Resource(attachmentId: id, fileName: name ?? id, mimeType: mimeType, disposition: "inline")
+            file = try await download(ReadAttachment(resource: resource))
+        case .file(let path):
+            file = try await download(path: path, scope: scope, inline: true)
+        case .toolOutput(let item, let index):
+            guard timeline?.threadId == scope.threadId, (0..<8).contains(index) else { throw T3Error.threadMismatch }
+            let resource = ReadToolImage.Resource(threadId: scope.threadId, itemId: item, index: index)
+            file = try await download(ReadToolImage(resource: resource))
+        case .remote(let url):
+            guard ["https", "http"].contains(url.scheme?.lowercased()), url.host != nil, url.user == nil,
+                  url.password == nil else { throw T3Error.attachmentUnsupported }
+            // 与签票下载共用无 Cookie、无认证头、拒绝跳转的传输层。
+            file = try await AttachmentTransfer.download(url)
+        case .embedded(let bytes): return bytes
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Task.checkCancellation()
+        guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+              size <= 32 * 1024 * 1024 else { throw T3Error.attachmentLimit }
+        return try Data(contentsOf: file, options: .mappedIfSafe)
     }
     #endif
 }

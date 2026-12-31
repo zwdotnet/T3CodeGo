@@ -71,6 +71,11 @@ public struct ThreadTimeline: Sendable {
     }
     public var runStatus: String? { currentRun?.status }
     public var runUserMessageId: MessageID? { currentRun?.userMessageId }
+    public var activeRunId: RunID? {
+        guard let run = currentRun, run.interruptible else { return nil }
+        return run.id
+    }
+    public var runStartedAt: String? { currentRun?.start }
 
     public func controls(in shell: ShellSnapshot) -> ThreadControls {
         guard let thread = shell.threads.first(where: { $0.id == threadId && $0.projectId == projectId }) else {
@@ -100,7 +105,8 @@ public struct ThreadTimeline: Sendable {
         for provider in projection.providerThreads where provider.appThreadId == projection.thread.id {
             usageByProviderThread[provider.id] = provider.contextUsage
         }
-        rows = projection.readingItems
+        let projected = projection.readingItems
+        rows = projected
         boundaries = HistoryBoundaries(rows: rows, cursor: snapshot.historyCursor, hasMore: snapshot.hasMoreHistory)
         for form in projection.requestForms where requests[form.requestId]?.finished != true { forms[form.id] = form }
         recordUsers(projection.messages, items: projection.visibleTurnItems)
@@ -111,7 +117,7 @@ public struct ThreadTimeline: Sendable {
            saved.rows.suffix(rows.count).elementsEqual(rows), Set(saved.rows.map(\.id)).count == saved.rows.count {
             rows = saved.rows
             var cursors = saved.pageCursors
-            if let first = projection.readingItems.first { cursors[first.id] = snapshot.historyCursor }
+            if let first = projected.first { cursors[first.id] = snapshot.historyCursor }
             boundaries = HistoryBoundaries(rows: rows, cursor: saved.cursor, hasMore: saved.hasMore, restored: cursors)
         }
     }
@@ -185,8 +191,7 @@ public struct ThreadTimeline: Sendable {
             }
             messages[value.id] = value
             if let index = rows.firstIndex(where: { $0.local == true && $0.messageId == value.id }) {
-                rows[index].text = value.text
-                rows[index].streaming = value.streaming
+                rows[index].merge(value, replaceBody: true)
             } else if isVisible(ReadingItem(value)) {
                 // 先到的消息可以立即显示，镜像条目到达后会原位接管。
                 if hasMore, let id = value.runId, runs[id]?.active != true,
@@ -201,13 +206,24 @@ public struct ThreadTimeline: Sendable {
             if item.type == "user_message", let id = item.messageId { confirmedUserMessageIDs.insert(id) }
             let projected = ProjectedTurnItem(position: 0, visibility: .local, sourceThreadId: threadId,
                                                sourceItemId: item.id, item: item)
-            var row = decorated(ReadingItem(projected))
+            let detail = item.messageId.flatMap { messages[$0] }
+            var row = decorated(ReadingItem(projected, detail: detail))
+            if item.textOmitted, detail == nil, let id = row.messageId,
+               let prior = rows.first(where: { $0.local == true && $0.messageId == id && $0.kind == row.kind }) {
+                row.text = prior.text
+            }
             if let messageId = row.messageId, let queued = queuedUsers[messageId] { row.text = queued.text }
             if let id = row.messageId { messages[id] = nil }
             upsert(row)
         case .run(let run):
             guard run.threadId == threadId else { throw T3Error.threadMismatch }
             runs[run.id.rawValue] = run
+            if let end = run.completedAt {
+                for index in rows.indices where rows[index].local == true && rows[index].runId == run.id.rawValue &&
+                    rows[index].kind == .assistant && rows[index].completedAt == nil && rows[index].updatedAt == nil {
+                    rows[index].completedAt = end
+                }
+            }
             if run.status != "queued", let id = run.userMessageId { queuedUsers[id] = nil }
             if run.status == "rolled_back" || run.status == "cancelled" { rows = rows.filter(isVisible) }
         case .request(let request):
@@ -238,6 +254,8 @@ public struct ThreadTimeline: Sendable {
     private func decorated(_ row: ReadingItem) -> ReadingItem {
         guard row.local == true else { return row }
         var result = row
+        if row.kind == .assistant, !row.streaming, row.completedAt == nil, row.updatedAt == nil,
+           let id = row.runId { result.completedAt = runs[id]?.completedAt }
         if let id = row.requestId, let request = requests[id] {
             result.status = request.status
             result.decision = request.decision
@@ -249,12 +267,19 @@ public struct ThreadTimeline: Sendable {
         return result
     }
 
-    private mutating func upsert(_ row: ReadingItem) {
+    private mutating func upsert(_ incoming: ReadingItem) {
+        var row = incoming
         let index = rows.firstIndex { current in
             current.id == row.id || (row.messageId != nil && current.local == true && current.messageId == row.messageId)
         }
         if let index {
             if !isVisible(row) { rows.remove(at: index); return }
+            if let id = row.messageId, rows[index].messageId == id, rows[index].kind == row.kind {
+                row.attachments = row.attachments ?? rows[index].attachments
+                row.startedAt = row.startedAt ?? rows[index].startedAt
+                row.updatedAt = row.updatedAt ?? rows[index].updatedAt
+                row.runId = row.runId ?? rows[index].runId
+            }
             if rows[index].ordinal == row.ordinal {
                 rows[index] = row
                 return
@@ -297,11 +322,13 @@ public struct ThreadTimeline: Sendable {
         var visibleMessages = Set(rows.filter { $0.local == true }.compactMap(\.messageId))
         var replacedPlaceholders = Set<String>()
         var older: [ReadingItem] = []
+        let details = Dictionary((page.messages ?? []).filter { $0.threadId == threadId }.map { ($0.id, $0) },
+                                 uniquingKeysWith: { first, _ in first })
         for value in page.items {
             guard value.sourceItemId == value.item.id,
                   value.visibility != .local || (value.sourceThreadId == threadId && value.item.threadId == threadId)
             else { throw T3Error.threadMismatch }
-            var row = ReadingItem(value)
+            var row = ReadingItem(value, detail: value.item.messageId.flatMap { details[$0] })
             guard known.insert(row.id).inserted else { continue }
             if row.local == true {
                 row = deferredItems[row.id] ?? row
@@ -311,7 +338,7 @@ public struct ThreadTimeline: Sendable {
                         let placeholder = ReadingItem.messageRowID(id)
                         guard known.contains(placeholder), replacedPlaceholders.insert(placeholder).inserted else { continue }
                     }
-                    if let newer = messages[id] { row.text = newer.text; row.streaming = newer.streaming }
+                    if let newer = messages[id] { row.merge(newer, replaceBody: true) }
                 }
             }
             if isVisible(row) { older.append(row) }
@@ -322,18 +349,7 @@ public struct ThreadTimeline: Sendable {
         for agent in page.subagents ?? [] where agent.threadId == threadId && subagents[agent.id] == nil {
             subagents[agent.id] = agent
         }
-        // 页内的正文只补充相应条目，不能把离窗消息作为新的尾部条目追加。
-        let details = Dictionary((page.messages ?? []).filter { $0.threadId == threadId }.map { ($0.id, $0) },
-                                 uniquingKeysWith: { first, _ in first })
-        for index in older.indices {
-            let row = older[index]
-            if row.local == true, let id = row.messageId, row.text.isEmpty,
-               messages[id] == nil, deferredItems[row.id] == nil, let detail = details[id] {
-                older[index].text = detail.text
-                older[index].streaming = detail.streaming
-            }
-            deferredItems[row.id] = nil
-        }
+        for row in older { deferredItems[row.id] = nil }
         rows.insert(contentsOf: older.map(decorated), at: 0)
     }
 }

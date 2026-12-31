@@ -8,6 +8,12 @@ struct ThreadRun: Decodable, Sendable {
     let status: String
     let queuePosition: Int?
     let queueHeld: Bool?
+    let requestedAt: String?
+    let workStartedAt: String?
+    let startedAt: String?
+    let completedAt: String?
+
+    var start: String? { workStartedAt ?? startedAt ?? requestedAt }
 
     var active: Bool { status == "queued" || interruptible }
     var interruptible: Bool { ["preparing", "starting", "running", "waiting"].contains(status) }

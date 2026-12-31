@@ -127,6 +127,9 @@ struct RootContainerView: View {
 
     private func choose(_ destination: Destination) {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if case .thread(let connection, let listing) = destination, connection == store.active?.id {
+            store.prepareToOpen(listing)
+        }
         pending = destination
         if drawerOpen {
             finishDrag(open: false)
@@ -170,6 +173,8 @@ struct RootContainerView: View {
                 ChatPreviewView(conversation: preview, theme: theme).id(preview)
             } else if let host = store.active, let window = store.window {
                 conversation(host, window: window)
+            } else if store.loading && store.thread != nil {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 WorkspaceHome(store: store, theme: theme, split: split,
                               pair: { panel = store.active == nil ? .add : .pairAgain },
@@ -251,8 +256,9 @@ struct RootContainerView: View {
             onPosition: { position in
                 store.updatePosition(position, connection: host.id, windowID: window.windowID)
             },
-            workspace: store, address: address, interactions: store.interactions, openQueue: { panel = .queue }
-        ).id(window.windowID)
+            workspace: store, address: address, interactions: store.interactions, feedback: store.composer.feedback,
+            mediaReady: store.livePhase == .synchronized && !store.offline, openQueue: { panel = .queue }
+        )
         InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
         ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,
                              info: { panel = .details }, create: create)

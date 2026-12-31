@@ -72,9 +72,96 @@ struct ReadAttachment: RPCPayload {
         let attachmentId: String
         let fileName: String
         let mimeType: String?
-        let disposition = "attachment"
+        let disposition: String
+
+        init(attachmentId: String, fileName: String, mimeType: String?, disposition: String = "attachment") {
+            self.attachmentId = attachmentId
+            self.fileName = fileName
+            self.mimeType = mimeType
+            self.disposition = disposition
+        }
     }
     let resource: Resource
+}
+
+/// 图片地址来自回复中的 Markdown。电脑路径只能交给该会话的主机签票。
+struct ReadThreadFile: RPCPayload {
+    static let method = ReadAttachment.method
+    struct Resource: Encodable, Sendable {
+        let _tag = "media-file"
+        let threadId: ThreadID
+        let path: String
+        let disposition: String?
+    }
+    let resource: Resource
+
+    init(threadId: ThreadID, path: String, download: Bool) throws {
+        guard !path.isEmpty, path.utf16.count <= 4096,
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !path.hasPrefix("//"), !path.hasPrefix("\\\\") else { throw T3Error.attachmentUnsupported }
+        resource = Resource(threadId: threadId, path: path, disposition: download ? "attachment" : nil)
+    }
+}
+
+struct ReadToolImage: RPCPayload {
+    static let method = ReadAttachment.method
+    struct Resource: Encodable, Sendable {
+        let _tag = "tool-output-image"
+        let threadId: ThreadID
+        let itemId: TurnItemID
+        let index: Int
+    }
+    let resource: Resource
+}
+
+public enum ChatImageSource: Equatable, Sendable {
+    case toolOutput(TurnItemID, Int)
+    case remote(URL)
+    case file(String)
+    case attachment(String)
+    case embedded(Data)
+
+    public init(_ raw: String) throws {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = value.lowercased()
+        if lower.hasPrefix("data:image/"), let separator = value.firstIndex(of: ","),
+           value[..<separator].lowercased().hasSuffix(";base64") {
+            guard value.utf8.count <= 14_000_000,
+                  let data = Data(base64Encoded: String(value[value.index(after: separator)...])), !data.isEmpty
+            else { throw T3Error.attachmentUnsupported }
+            self = .embedded(data)
+            return
+        }
+        if lower.hasPrefix("attachment:") {
+            let id = String(value.dropFirst("attachment:".count).drop(while: { $0 == "/" }))
+            guard AttachmentTicket.validID(id) else { throw T3Error.attachmentUnsupported }
+            self = .attachment(id)
+            return
+        }
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            guard let url = URL(string: value), url.host?.isEmpty == false, url.user == nil, url.password == nil
+            else { throw T3Error.attachmentUnsupported }
+            self = .remote(url)
+            return
+        }
+        if let prefix = ["media:", "@image:", "@file:", "file://", "sandbox:"].first(where: lower.hasPrefix) {
+            value.removeFirst(prefix.count)
+        }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = value.first, value.count > 1, (first == "\"" || first == "'"), value.last == first {
+            value = String(value.dropFirst().dropLast())
+        }
+        value = (value.removingPercentEncoding ?? value).replacingOccurrences(of: "\\", with: "/")
+        // T3 桌面链接将盘符路径写为 /C:/…，主机文件接口需要 C:/…。
+        if value.hasPrefix("/"), let drive = value.dropFirst().first, drive.isASCII, drive.isLetter,
+           value.dropFirst(2).hasPrefix(":/") { value.removeFirst() }
+        let drivePath = value.first?.isASCII == true && value.first?.isLetter == true && value.dropFirst().hasPrefix(":/")
+        guard !value.isEmpty, !value.hasPrefix("//"),
+              drivePath || !value.prefix(while: { $0 != "/" }).contains(":") else {
+            throw T3Error.attachmentUnsupported
+        }
+        self = .file(value)
+    }
 }
 
 /// 票据仅本次传输有效。只拼接固定的同源路由，拒绝重定向和可改变路径的编码。
@@ -157,6 +244,10 @@ enum AttachmentTransfer {
 
     static func download(_ ticket: AttachmentTicket, base: URL) async throws -> URL {
         let url = try ticket.url(on: base, uploading: false, now: Date())
+        return try await download(url)
+    }
+
+    static func download(_ url: URL) async throws -> URL {
         let (local, response) = try await session.download(from: url)
         do {
             try validate(response, url: url, status: 200)
