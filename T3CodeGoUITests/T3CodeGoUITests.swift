@@ -383,10 +383,33 @@ final class T3CodeGoUITests: XCTestCase {
                                                     ["Done", "完成"])).firstMatch
         let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 90) || add.exists)
-        // 系统照片网格跨进程加载。按一次快照中的实际位置选取同一行的两格，避免逐个查询所有缩略图。
-        let screen = app.frame
+        // 系统相册在「正在载入」页就有取消按钮。等同一帧里出现两张照片再操作，只点一次。
+        let deadline = Date(timeIntervalSinceNow: 90)
+        var pair = try photoPair(in: app.snapshot())
+        while pair == nil && Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
+            pair = try photoPair(in: app.snapshot())
+        }
+        guard let pair else {
+            capture("iphone-picker-unavailable")
+            XCTFail("系统照片网格中找不到两张可选图片")
+            return
+        }
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        for tile in pair {
+            origin.withOffset(CGVector(dx: tile.midX, dy: tile.midY)).tap()
+        }
+        XCTAssertTrue(add.waitForExistence(timeout: 90))
+        XCTAssertTrue(add.isEnabled)
+        capture("iphone-picker")
+        add.tap()
+    }
+
+    @MainActor
+    private func photoPair(in snapshot: XCUIElementSnapshot) -> [CGRect]? {
+        let screen = snapshot.frame
         var tiles: [CGRect] = []
-        var nodes = [try app.snapshot()]
+        var nodes = [snapshot]
         while let node = nodes.popLast() {
             nodes.append(contentsOf: node.children)
             let frame = node.frame
@@ -397,20 +420,12 @@ final class T3CodeGoUITests: XCTestCase {
             tiles.append(frame)
         }
         tiles.sort { $0.minY == $1.minY ? $0.minX < $1.minX : $0.minY < $1.minY }
-        guard let first = tiles.first,
-              let second = tiles.last(where: { abs($0.midY - first.midY) < 4 && $0.minX > first.midX }) else {
-            capture("iphone-picker-unavailable")
-            XCTFail("系统照片网格中找不到两张可选图片")
-            return
+        for first in tiles {
+            if let second = tiles.last(where: { abs($0.midY - first.midY) < 4 && $0.minX > first.midX }) {
+                return [first, second]
+            }
         }
-        let origin = app.coordinate(withNormalizedOffset: .zero)
-        for tile in [first, second] {
-            origin.withOffset(CGVector(dx: tile.midX, dy: tile.midY)).tap()
-        }
-        XCTAssertTrue(add.waitForExistence(timeout: 90))
-        XCTAssertTrue(add.isEnabled)
-        capture("iphone-picker")
-        add.tap()
+        return nil
     }
 
     @MainActor
