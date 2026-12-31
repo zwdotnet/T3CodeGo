@@ -257,7 +257,9 @@ struct RootContainerView: View {
                 store.updatePosition(position, connection: host.id, windowID: window.windowID)
             },
             workspace: store, address: address, interactions: store.interactions, feedback: store.composer.feedback,
-            mediaReady: store.livePhase == .synchronized && !store.offline, openQueue: { panel = .queue }
+            mediaReady: store.livePhase == .synchronized && !store.offline,
+            fileAccessDenied: store.access?.canReadFiles == false, pairAgain: { panel = .pairAgain },
+            openQueue: { panel = .queue }
         )
         InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
         ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,

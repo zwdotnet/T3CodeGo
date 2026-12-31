@@ -1,5 +1,6 @@
 import AgentAppCore
 import SwiftUI
+import T3ClientCore
 import UIKit
 
 private enum RenderSegment: Identifiable {
@@ -51,9 +52,11 @@ struct MarkdownRendererView: View, Equatable {
     var linkContext: LinkContext = .empty
     var mediaReady = true
     var onLoadImageData: ((String) async throws -> Data)? = nil
-    var onPreviewImage: ((UIImage) -> Void)? = nil
+    var onPreviewImage: ((UIImage, Int) -> Void)? = nil
     var onOpenFullscreenTable: ((FullscreenTablePayload) -> Void)? = nil
     var onOpenURL: ((URL) -> Void)? = nil
+    var onSaveFile: ((URL) -> Void)? = nil
+    var onPairForFiles: (() -> Void)? = nil
 
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
@@ -65,6 +68,7 @@ struct MarkdownRendererView: View, Equatable {
             && lhs.isStreaming == rhs.isStreaming
             && lhs.linkContext == rhs.linkContext
             && lhs.mediaReady == rhs.mediaReady
+            && (lhs.onPairForFiles == nil) == (rhs.onPairForFiles == nil)
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
@@ -86,7 +90,7 @@ struct MarkdownRendererView: View, Equatable {
         return c
     }()
 
-    private var cachedBlocks: [MarkdownBlock] {
+    static func blocks(for markdown: String, isStreaming: Bool) -> [MarkdownBlock] {
         if isStreaming {
             return MarkdownParser.parse(markdown)
         }
@@ -102,7 +106,7 @@ struct MarkdownRendererView: View, Equatable {
     }
 
     var body: some View {
-        let blocks = cachedBlocks
+        let blocks = Self.blocks(for: markdown, isStreaming: isStreaming)
         Group {
             if isStreaming {
                 VStack(alignment: .leading, spacing: 0) {
@@ -777,10 +781,17 @@ struct MarkdownRendererView: View, Equatable {
                 )
                 .fixedSize(horizontal: false, vertical: true)
 
-        case .image(_, let alt, let rawURL):
+        case .image(let blockID, let alt, let rawURL):
             let resolvedURL = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
             VStack(alignment: .leading, spacing: 6) {
-                if let loader = onLoadImageData {
+                if let onPairForFiles, case .file = try? ChatImageSource(resolvedURL) {
+                    Button(action: onPairForFiles) {
+                        Label("重新配对以读取电脑图片", systemImage: "lock")
+                            .font(.subheadline).frame(maxWidth: .infinity, minHeight: 56)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(theme.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+                } else if let loader = onLoadImageData {
                     AuthenticatedRemoteImageView(
                         urlString: resolvedURL,
                         theme: theme,
@@ -788,7 +799,7 @@ struct MarkdownRendererView: View, Equatable {
                         cacheScope: linkContext.cacheScope,
                         loadData: loader,
                         onPreview: { img in
-                            onPreviewImage?(img)
+                            onPreviewImage?(img, blockID)
                         }
                     )
                     .id(linkContext.cacheScope + resolvedURL + (mediaReady ? "#online" : "#cache"))
@@ -976,10 +987,11 @@ struct MarkdownRendererView: View, Equatable {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PressScaleButtonStyle(pressedScale: 0.985))
+        .accessibilityIdentifier("chat.file.card")
         .contextMenu {
             Button {
                 if let resolved = MarkdownParser.linkTarget(rawRef, context: linkContext) {
-                    onOpenURL?(resolved)
+                    (onSaveFile ?? onOpenURL)?(resolved)
                 }
             } label: {
                 Label("下载文件", systemImage: "arrow.down.circle")

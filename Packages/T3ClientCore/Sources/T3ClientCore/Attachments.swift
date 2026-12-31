@@ -84,7 +84,31 @@ struct ReadAttachment: RPCPayload {
     let resource: Resource
 }
 
-/// 图片地址来自回复中的 Markdown。电脑路径只能交给该会话的主机签票。
+/// 聊天里的网页仍交给浏览器，明确指向文档、媒体或下载包的链接走本地文件查看器。
+public enum ChatFileSource: Sendable {
+    case computer(String)
+    case web(URL)
+
+    public static func isWebFile(_ url: URL) -> Bool {
+        guard ["https", "http"].contains(url.scheme?.lowercased()), url.host != nil,
+              url.user == nil, url.password == nil else { return false }
+        switch url.pathExtension.lowercased() {
+        case "pdf", "ppt", "pptx", "key", "doc", "docx", "rtf", "xls", "xlsx", "csv", "tsv", "pages", "numbers",
+             "png", "jpg", "jpeg", "webp", "heic", "gif", "tiff", "mp3", "wav", "m4a", "mov", "mp4", "m4v",
+             "epub", "zip", "gz", "tar", "7z", "rar", "ipa", "dmg": return true
+        default: return false
+        }
+    }
+
+    public var name: String {
+        switch self {
+        case .computer(let path): return (path as NSString).lastPathComponent
+        case .web(let url): return url.lastPathComponent
+        }
+    }
+}
+
+/// 电脑路径只能交给该会话的主机签票。
 struct ReadThreadFile: RPCPayload {
     static let method = ReadAttachment.method
     struct Resource: Encodable, Sendable {
@@ -92,6 +116,7 @@ struct ReadThreadFile: RPCPayload {
         let threadId: ThreadID
         let path: String
         let disposition: String?
+        let hostOnly: Bool?
     }
     let resource: Resource
 
@@ -99,7 +124,9 @@ struct ReadThreadFile: RPCPayload {
         guard !path.isEmpty, path.utf16.count <= 4096,
               !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !path.hasPrefix("//"), !path.hasPrefix("\\\\") else { throw T3Error.attachmentUnsupported }
-        resource = Resource(threadId: threadId, path: path, disposition: download ? "attachment" : nil)
+        let absolute = path.hasPrefix("/") || path.hasPrefix("~/") || path.dropFirst().hasPrefix(":/")
+        resource = Resource(threadId: threadId, path: path, disposition: download ? "attachment" : nil,
+                            hostOnly: !download && !absolute ? true : nil)
     }
 }
 
@@ -151,7 +178,14 @@ public enum ChatImageSource: Equatable, Sendable {
         if let first = value.first, value.count > 1, (first == "\"" || first == "'"), value.last == first {
             value = String(value.dropFirst().dropLast())
         }
+        // 链接的行号和预览片段不属于文件名。先处理片段，保留文件名中编码的井号。
+        if let fragment = value.firstIndex(of: "#"), value[..<fragment].contains(".") {
+            value = String(value[..<fragment])
+        }
         value = (value.removingPercentEncoding ?? value).replacingOccurrences(of: "\\", with: "/")
+        if let location = value.range(of: #"[:][0-9]+(?::[0-9]+)?$"#, options: .regularExpression) {
+            value.removeSubrange(location)
+        }
         // T3 桌面链接将盘符路径写为 /C:/…，主机文件接口需要 C:/…。
         if value.hasPrefix("/"), let drive = value.dropFirst().first, drive.isASCII, drive.isLetter,
            value.dropFirst(2).hasPrefix(":/") { value.removeFirst() }

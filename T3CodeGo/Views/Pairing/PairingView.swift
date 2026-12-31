@@ -69,7 +69,7 @@ struct PairingView: View {
                         }
                         .pickerStyle(.segmented)
                         .accessibilityIdentifier("pair.access")
-                        Text("发送消息和中断运行需要选择“读取和操作”，并获得电脑授权。")
+                        Text("两种模式均申请读取会话中的电脑文件和图片。发送消息和中断运行需要选择“读取和操作”。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .disabled(authorizing)
@@ -94,6 +94,9 @@ struct PairingView: View {
                 }
             }
             .navigationTitle(replacing == nil ? "添加电脑" : "重新配对")
+            .onAppear {
+                if link == nil, let replacing { access = replacing.requestedAccess }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

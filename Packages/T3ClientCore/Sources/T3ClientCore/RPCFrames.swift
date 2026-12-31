@@ -97,6 +97,7 @@ enum RPCFrame: Decodable, Sendable {
                     switch problem.requiredPermission ?? problem.requiredScope {
                     case "orchestration:read": return .readDenied
                     case "orchestration:operate": denial = .operateDenied
+                    case "filesystem:read": denial = .fileReadDenied
                     default: break
                     }
                 } else if problem.reason == "scope_not_granted" {
@@ -104,6 +105,20 @@ enum RPCFrame: Decodable, Sendable {
                 }
             }
             return denial
+        }
+
+        var assetError: T3Error? {
+            for entry in cause ?? [] {
+                switch entry.error?._tag {
+                case "AssetWorkspaceAssetNotFoundError", "AssetWorkspaceAssetInspectionError",
+                     "AssetWorkspaceContextNotFoundError", "AssetWorkspaceResolutionError", "AssetWorkspacePathValidationError":
+                    return .fileUnavailable
+                case "AssetPreviewTypeValidationError": return .filePreviewUnsupported
+                case "AssetAttachmentNotFoundError": return .attachmentExpired
+                default: continue
+                }
+            }
+            return nil
         }
     }
 
@@ -141,7 +156,11 @@ enum RPCFrame: Decodable, Sendable {
                             // 辅助请求失败不能中断已订阅的聊天流。
                             self = .receipt(command, .failure(.invalidResponse))
                         }
-                    case "Failure": self = .receipt(command, .failure(exit.denial(legacy: .operateDenied) ?? .commandRejected))
+                    case "Failure":
+                        let asset = requests.method(command) == ReadAttachment.method
+                        let denial = exit.denial(legacy: asset ? .fileReadDenied : .operateDenied)
+                        let failure = denial ?? (asset ? exit.assetError : nil) ?? .commandRejected
+                        self = .receipt(command, .failure(failure))
                     default: throw T3Error.liveProtocol
                     }
                     return

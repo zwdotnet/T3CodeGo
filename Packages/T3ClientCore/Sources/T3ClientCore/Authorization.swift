@@ -3,8 +3,11 @@ import Foundation
 public enum PairingAccess: String, Codable, Sendable {
     case readOnly, interactive
 
-    var scopes: [String] {
-        self == .readOnly ? ["orchestration:read"] : ["orchestration:read", "orchestration:operate"]
+    func scopes(separateFileAccess: Bool) -> [String] {
+        var result = ["orchestration:read"]
+        if self == .interactive { result.append("orchestration:operate") }
+        if separateFileAccess { result.append("filesystem:read") }
+        return result
     }
 }
 
@@ -31,12 +34,14 @@ public struct PairingPreview: Sendable {
     public let environmentId: String
     public let serverVersion: String
     public let kind: TokenKind
+    let separateFileAccess: Bool
     let link: PairingLink
 }
 
 public struct SessionAccess: Equatable, Sendable {
     public let canOperate: Bool
     public let kind: TokenKind
+    public internal(set) var canReadFiles = false
     public internal(set) var uploads = UploadLimits()
 }
 
@@ -77,12 +82,16 @@ struct TokenResponse: Decodable {
 }
 
 struct SessionState: Decodable {
-    struct Auth: Decodable { let sessionMethods: [String] }
+    struct Auth: Decodable {
+        let sessionMethods: [String]
+        let serverUpdateScope: String?
+    }
     let auth: Auth
     let authenticated: Bool
     let sessionMethod: String?
     let sessionId: String?
     let permissions: [String]
+    let separateFileAccess: Bool
 
     private enum CodingKeys: CodingKey { case auth, authenticated, sessionMethod, sessionId, permissions, scopes }
 
@@ -92,6 +101,8 @@ struct SessionState: Decodable {
         authenticated = try fields.decode(Bool.self, forKey: .authenticated)
         sessionMethod = try fields.decodeIfPresent(String.self, forKey: .sessionMethod)
         sessionId = try fields.decodeIfPresent(String.self, forKey: .sessionId)
+        // 对齐官方 sessionGrantsScope。仅旧版服务端把文件读取并入会话读取。
+        separateFileAccess = fields.contains(.permissions) || auth.serverUpdateScope != nil
         if fields.contains(.permissions) {
             permissions = try fields.decode([String].self, forKey: .permissions)
         } else {
@@ -105,7 +116,8 @@ struct SessionState: Decodable {
               grant.sessionId == nil || sessionId == grant.sessionId else { throw T3Error.sessionChanged }
         guard permissions.contains("orchestration:read") else { throw T3Error.readDenied }
         let canOperate = grant.profile.requestedAccess == .interactive && permissions.contains("orchestration:operate")
-        return SessionAccess(canOperate: canOperate, kind: grant.kind)
+        let canReadFiles = permissions.contains("filesystem:read") || !separateFileAccess
+        return SessionAccess(canOperate: canOperate, kind: grant.kind, canReadFiles: canReadFiles)
     }
 }
 

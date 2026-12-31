@@ -41,6 +41,24 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
         lineage?.relationshipToParent == "subagent" || delegatedFrom != nil
     }
 
+    public var waitingForInput: Bool {
+        pendingRuntimeRequest != nil || (activityRunStatus ?? status) == "waiting"
+    }
+
+    public var isExecuting: Bool {
+        if waitingForInput { return false }
+        switch activityRunStatus ?? status {
+        case "preparing", "starting", "running": return true
+        case "idle": return activeRunId != nil
+        default: return false
+        }
+    }
+
+    public var updatedDate: Date? {
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: updatedAt.contains("."))
+        return try? format.parse(updatedAt)
+    }
+
     public func parentID(in environment: String) -> ThreadID? {
         guard isSubagent else { return nil }
         if let source = delegatedFrom {
@@ -77,9 +95,14 @@ public struct ShellSnapshot: Codable, Equatable, Sendable {
         threads.first { $0.id == id } ?? archivedThreads.first { $0.id == id }
     }
 
-    /// 过滤仅用于导航。保留父线程的子任务投影、订阅序号和原始缓存。
+    /// 抽屉、搜索和恢复选中项共用此顺序，时间相同的行保留快照顺序。
     public func listedThreads(archived: Bool) -> [ThreadListing] {
-        (archived ? archivedThreads : threads).filter { !$0.isSubagent }
+        let visible = (archived ? archivedThreads : threads).filter { !$0.isSubagent }
+        let rows = visible.map { (thread: $0, running: !archived && $0.isExecuting, date: $0.updatedDate ?? .distantPast) }
+        return rows.sorted { lhs, rhs in
+            if lhs.running != rhs.running { return lhs.running }
+            return lhs.date > rhs.date
+        }.map(\.thread)
     }
 }
 

@@ -40,7 +40,8 @@ public struct T3Service: Sendable {
             throw T3Error.unsupportedAuth
         }
         return PairingPreview(label: host.label, environmentId: host.environmentId,
-                              serverVersion: host.serverVersion, kind: kind, link: link)
+                              serverVersion: host.serverVersion, kind: kind,
+                              separateFileAccess: anonymous.separateFileAccess, link: link)
     }
 
     public func authorize(_ preview: PairingPreview, access: PairingAccess) async throws -> AuthorizedConnection {
@@ -52,7 +53,8 @@ public struct T3Service: Sendable {
                                         label: current.label, serverVersion: current.serverVersion, requestedAccess: access)
         try Task.checkCancellation()
         let key = current.kind == .dpop ? http.proofs.makeKey() : nil
-        let response = try await http.exchange(on: current.baseURL, subject: preview.link.consume(), key: key, access: access)
+        let scopes = access.scopes(separateFileAccess: current.separateFileAccess)
+        let response = try await http.exchange(on: current.baseURL, subject: preview.link.consume(), key: key, scopes: scopes)
         var grant = try SessionGrant(profile: profile, response: response, key: key, now: now())
         let state: SessionState
         do {

@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography
+    case pairing, connected, offline, conversation, typography, media
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -31,11 +31,12 @@ enum SimulatorCapture: String {
         let profile = ConnectionProfile(id: UUID(), baseURL: try PairingLink(Self.sampleLink()).baseURL,
                                         environmentId: "studio", label: "工作室电脑", serverVersion: "0.1.18",
                                         requestedAccess: .interactive)
-        let chat = self == .conversation || self == .typography
+        let chat = self == .conversation || self == .typography || self == .media
         let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data((chat ? Self.chatShell : Self.shell).utf8))
         let source: String
         switch self {
         case .conversation: source = Self.conversationThread
+        case .media: source = Self.mediaThread
         case .typography: source = Self.typographyThread
         default: source = Self.thread
         }
@@ -52,7 +53,7 @@ enum SimulatorCapture: String {
         } else if !chat {
             try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
         }
-        var access = SessionAccess(canOperate: true, kind: .dpop)
+        var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: true)
         access.uploads = UploadLimits(images: true, files: 52_428_800, questions: true)
         let models = try JSONDecoder().decode(ModelCatalog.self, from: Data(Self.catalog.utf8))
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
@@ -89,16 +90,35 @@ enum SimulatorCapture: String {
 
     // 只替换隔离场景中的下载结果，解码、缓存、缩略图和全屏操作走聊天页原有路径。
     @MainActor
+    static func document(_ source: ChatFileSource) throws -> URL {
+        guard case .computer("D:/demo files/画册 (2).pdf") = source else { throw T3Error.fileUnavailable }
+        let page = CGRect(x: 0, y: 0, width: 480, height: 360)
+        let pdf = UIGraphicsPDFRenderer(bounds: page).pdfData { renderer in
+            renderer.beginPage()
+            let heading: NSString = "山景画册 · 导出说明"
+            heading.draw(at: CGPoint(x: 32, y: 36), withAttributes: [.font: UIFont.systemFont(ofSize: 25, weight: .semibold)])
+            let note: NSString = "横幅与方图已导出，可存储到文件。"
+            note.draw(at: CGPoint(x: 32, y: 90), withAttributes: [.font: UIFont.systemFont(ofSize: 16)])
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try pdf.write(to: url)
+        return url
+    }
+
+    @MainActor
     static func image(_ source: ChatImageSource) throws -> Data {
         let color: UIColor
         var width: CGFloat = 160
         switch source {
         case .attachment("draft"): color = .systemOrange
         case .attachment("input"): color = .systemTeal
-        case .attachment("output"): color = .systemIndigo
+        case .attachment("output"), .attachment("second"): color = .systemIndigo
         case .file("D:/demo files/山景 (2).png"):
             width = 640
             color = .systemBlue
+        case .file("导出/晚霞 (3).png"):
+            width = 960
+            color = .systemOrange
         default: throw T3Error.attachmentUnsupported
         }
         let size = CGSize(width: width, height: 160)
@@ -124,9 +144,21 @@ enum SimulatorCapture: String {
      "threads":[
         {"id":"t","projectId":"p","title":"山景插画","status":"idle","updatedAt":"2026-08-01T07:30:00Z",
          "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}},
-        {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-08-01T07:31:00Z",
+        {"id":"old","projectId":"p","title":"绘制草图","status":"idle","updatedAt":"2026-08-01T07:20:00Z"},
+        {"id":"latest","projectId":"p","title":"查看导出尺寸","status":"completed","updatedAt":"2026-08-01T07:45:00Z"},
+        {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-08-01T07:10:00Z",
          "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}}],
      "archivedThreads":[]}
+    """#
+
+    private static let mediaThread = #"""
+    {"snapshotSequence":20,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":2,
+     "projection":{"thread":{"id":"t","projectId":"p","title":"山景插画"},"visibleTurnItems":[],
+      "messages":[{"id":"u","threadId":"t","role":"user","text":"将这两张图排成横幅，并导出画册。","streaming":false,
+          "attachments":[{"type":"image","id":"input","name":"山景.png","mimeType":"image/png"},
+                         {"type":"image","id":"second","name":"暮色.png","mimeType":"image/png"}]},
+        {"id":"a","threadId":"t","role":"assistant","updatedAt":"2026-08-01T07:30:00Z","streaming":false,
+          "text":"@file:\"D:/demo files/画册 (2).pdf\"\n\n![山脊](/D:/demo%20files/山景%20(2).png)\n\n![晚霞](导出/晚霞 (3).png)"}]}}
     """#
 
     private static let conversationThread = #"""

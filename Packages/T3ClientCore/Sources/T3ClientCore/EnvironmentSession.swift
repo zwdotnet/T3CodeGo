@@ -117,7 +117,7 @@ public actor EnvironmentSession {
     private func replaceGrant(_ previous: SessionGrant) async throws -> SessionGrant {
         try checkActive()
         guard let key = previous.deviceKey else { throw T3Error.sessionExpired }
-        let result = try await service.http.exchange(on: profile.baseURL, subject: previous.token, key: key, access: nil)
+        let result = try await service.http.exchange(on: profile.baseURL, subject: previous.token, key: key, scopes: nil)
         try checkActive()
         var replacement = try SessionGrant(profile: profile, response: result, key: key, now: service.now())
         replacement.sessionId = previous.sessionId

@@ -693,10 +693,15 @@ extension WorkspaceStore {
         }
     }
 
-    func download(path: String, in scope: DeliveryScope) async throws -> URL {
+    func download(_ source: ChatFileSource, in scope: DeliveryScope) async throws -> URL {
         guard let live, livePhase == .synchronized, scope == composer.scope else { throw T3Error.network }
+        #if DEBUG && targetEnvironment(simulator)
+        if session == nil, samples[scope.threadId] != nil, SimulatorCapture.requested == .media {
+            return try SimulatorCapture.document(source)
+        }
+        #endif
         let request = generation
-        let file = try await live.download(path: path, scope: scope, inline: false)
+        let file = try await live.download(source, scope: scope)
         do {
             try check(request)
             return file
@@ -718,7 +723,8 @@ extension WorkspaceStore {
         let request = generation
         let bytes: Data
         #if DEBUG && targetEnvironment(simulator)
-        if session == nil, samples[scope.threadId] != nil, SimulatorCapture.requested == .conversation {
+        if session == nil, samples[scope.threadId] != nil,
+           SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media {
             bytes = try SimulatorCapture.image(source)
         } else {
             bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)

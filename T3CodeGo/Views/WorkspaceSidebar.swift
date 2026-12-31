@@ -302,7 +302,7 @@ struct WorkspaceSidebar: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if let date = Self.fractional.date(from: thread.updatedAt) ?? Self.seconds.date(from: thread.updatedAt) {
+                if let date = thread.updatedDate {
                     Text(date, style: .relative).lineLimit(1).font(.caption2).foregroundColor(theme.textTertiary)
                         .frame(maxWidth: 68, alignment: .trailing)
                 }
@@ -316,21 +316,14 @@ struct WorkspaceSidebar: View {
         .accessibilityIdentifier("thread." + thread.id.rawValue)
     }
 
-    private static let seconds = ISO8601DateFormatter()
-    private static let fractional: ISO8601DateFormatter = {
-        let date = ISO8601DateFormatter()
-        date.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return date
-    }()
-
     @ViewBuilder
     private func status(_ thread: ThreadListing) -> some View {
-        if thread.pendingRuntimeRequest != nil || thread.status == "waiting" {
+        if thread.waitingForInput {
             Image(systemName: "questionmark.circle").foregroundColor(theme.warningAmber).accessibilityLabel("等待输入")
+        } else if thread.isExecuting {
+            ProgressView().scaleEffect(0.62).frame(width: 14, height: 14).accessibilityLabel("运行中")
         } else if thread.status == "queued" {
             Image(systemName: "clock").foregroundColor(theme.textSecondary).accessibilityLabel("排队中")
-        } else if ["preparing", "starting", "running"].contains(thread.status) {
-            ProgressView().scaleEffect(0.62).frame(width: 14, height: 14).accessibilityLabel("运行中")
         } else { Color.clear.frame(width: 14, height: 14) }
     }
 

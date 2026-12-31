@@ -11,6 +11,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case operateDenied, commandRejected, threadBusy, runChanged
     case queueChanged, requestChanged, interactionPending, interactionUnknown
     case attachmentUnsupported, attachmentLimit, attachmentExpired, modelUnavailable, launchUnconfirmed
+    case fileReadDenied, fileUnavailable, filePreviewUnsupported
 
     public var errorDescription: String? {
         switch self {
@@ -52,6 +53,9 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .attachmentUnsupported: return "当前电脑不支持此附件，请检查格式或上传权限。"
         case .attachmentLimit: return "附件超过电脑允许的大小或数量，请移除或缩小后重试。"
         case .attachmentExpired: return "附件引用已失效，请移除后重新选择。"
+        case .fileReadDenied: return "当前配对缺少电脑文件读取权限。请在电脑生成允许读取文件的新链接，然后重新配对。"
+        case .fileUnavailable: return "电脑找不到这个文件或无法读取，请检查文件路径和访问权限。"
+        case .filePreviewUnsupported: return "电脑无法直接预览这个格式，请下载后打开。"
         case .modelUnavailable: return "当前提供方未提供此选项，请刷新模型列表。"
         case .launchUnconfirmed: return "尚未确认首条消息，请核对后再试。"
         }

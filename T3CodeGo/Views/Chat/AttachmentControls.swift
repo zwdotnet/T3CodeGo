@@ -174,7 +174,7 @@ struct AttachmentTray: View {
                                 ZStack(alignment: .topTrailing) {
                                     MessageImageThumbnail(workspace: workspace, scope: scope, id: item.id,
                                                           name: item.name, mimeType: item.mimeType, theme: theme) {
-                                        previewImage = PreviewImagePayload(image: $0)
+                                        openGallery(image: $0, selected: item.id)
                                     }
                                     .scaleEffect(2.0 / 3.0).frame(width: 64, height: 64)
                                     Button { remove(item.id) } label: {
@@ -227,7 +227,7 @@ struct AttachmentTray: View {
             }
         }
         .buttonStyle(.borderless)
-        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(image: $0.image) }
+        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(payload: $0) }
         .onAppear { visible = true }
         .onDisappear {
             visible = false
@@ -243,6 +243,16 @@ struct AttachmentTray: View {
             case .file: DocumentPicker { url in upload(.file(url)) }
             }
         }
+    }
+
+    private func openGallery(image: UIImage, selected: String) {
+        guard visible else { return }
+        let photos = files.filter { $0.type == .image || $0.mimeType.hasPrefix("image/") }
+        guard let index = photos.firstIndex(where: { $0.id == selected }) else { return }
+        let pages = photos.map {
+            GalleryImage.attachment(id: $0.id, name: $0.name, mimeType: $0.mimeType, workspace: workspace, scope: scope)
+        }
+        previewImage = PreviewImagePayload(pages: pages, index: index, image: image)
     }
 
     private func upload(_ source: AttachmentTransferStore.Source) {
@@ -325,7 +335,7 @@ struct AttachmentLink: View {
 
     var body: some View {
         let theme = AppTheme(isDark: scheme == .dark)
-        Button(action: download) {
+        Button { download() } label: {
             HStack(spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.accentSoft)
@@ -341,22 +351,21 @@ struct AttachmentLink: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.surfaceElevated))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
         }
-        .accessibilityLabel("预览" + name)
+        .accessibilityLabel("打开或保存" + name)
         .disabled(task != nil)
+        .contextMenu {
+            Button { download(saveOnly: true) } label: { Label("存储到文件", systemImage: "folder.badge.plus") }
+        }
         .onDisappear { task?.cancel() }
         .sheet(item: $preview) { file in
-            NavigationView {
-                FilePreview(file: file.url)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { preview = nil } } }
-            }.navigationViewStyle(.stack)
+            DownloadedFileSheet(file: file)
         }
         .alert("无法打开附件", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } })) {
             Button("好") { issue = nil }
         } message: { Text(issue ?? "") }
     }
 
-    private func download() {
+    private func download(saveOnly: Bool = false) {
         guard task == nil else { return }
         task = Task {
             defer { task = nil }
@@ -364,7 +373,7 @@ struct AttachmentLink: View {
                 let file = try await workspace.download(id: id, name: name, mimeType: mimeType, in: scope)
                 defer { try? FileManager.default.removeItem(at: file) }
                 try Task.checkCancellation()
-                preview = try LocalPreview(file: file, name: name)
+                preview = try LocalPreview(file: file, name: name, mimeType: mimeType, saveOnly: saveOnly)
             } catch {
                 if !Task.isCancelled { issue = (error as? T3Error)?.localizedDescription ?? "请检查连接后再试。" }
             }
@@ -374,18 +383,99 @@ struct AttachmentLink: View {
 
 final class LocalPreview: Identifiable {
     let url: URL
+    let saveOnly: Bool
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    init(file: URL, name: String) throws {
-        let leaf = (name as NSString).lastPathComponent
+    init(file: URL, name: String, mimeType: String? = nil, saveOnly: Bool = false) throws {
+        var leaf = (name.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
         guard !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else { throw T3Error.invalidResponse }
+        if (leaf as NSString).pathExtension.isEmpty, let mimeType,
+           let ext = UTType(mimeType: mimeType)?.preferredFilenameExtension {
+            leaf += "." + ext
+        }
+        let suffix = (leaf as NSString).pathExtension
+        if leaf.utf8.count > 255 {
+            let ext = suffix.isEmpty || suffix.utf8.count > 32 ? "" : "." + suffix
+            var stem = leaf.dropLast(ext.count)
+            while stem.utf8.count + ext.utf8.count > 255 { stem = stem.dropLast() }
+            leaf = String(stem) + ext
+        }
+        self.saveOnly = saveOnly
         url = directory.appendingPathComponent(leaf)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: file, to: url)
+        do {
+            try FileManager.default.moveItem(at: file, to: url)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
-struct FilePreview: UIViewControllerRepresentable {
+/// 大文件保留在临时目录，Quick Look 和文件选择器共用同一个本地 URL。
+struct DownloadedFileSheet: View {
+    let file: LocalPreview
+    @Environment(\.dismiss) private var dismiss
+    @State private var exporting = false
+
+    private var canPreview: Bool {
+        let archives = ["zip", "tar", "gz", "7z", "rar", "ipa", "dmg"]
+        return !file.saveOnly && !archives.contains(file.url.pathExtension.lowercased()) &&
+            QLPreviewController.canPreview(file.url as NSURL)
+    }
+
+    var body: some View {
+        if canPreview {
+            NavigationView {
+                FilePreview(file: file.url)
+                    .navigationTitle(file.url.lastPathComponent)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("存储") { exporting = true }
+                                .accessibilityLabel("存储到文件").accessibilityIdentifier("chat.file.save")
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { dismiss() }.accessibilityIdentifier("chat.file.close")
+                        }
+                    }
+            }
+            .navigationViewStyle(.stack)
+            .sheet(isPresented: $exporting) { FileExportPicker(file: file) }
+        } else {
+            FileExportPicker(file: file)
+        }
+    }
+}
+
+private struct FileExportPicker: UIViewControllerRepresentable {
+    let file: LocalPreview
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator { Coordinator(file: file, dismiss: dismiss) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let controller = UIDocumentPickerViewController(forExporting: [file.url], asCopy: true)
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        // 选择器完成拷贝前保留源文件，即使原消息行已滚出复用区。
+        let file: LocalPreview
+        let dismiss: DismissAction
+        init(file: LocalPreview, dismiss: DismissAction) {
+            self.file = file
+            self.dismiss = dismiss
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { dismiss() }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { dismiss() }
+    }
+}
+
+private struct FilePreview: UIViewControllerRepresentable {
     let file: URL
     func makeCoordinator() -> Coordinator { Coordinator(file) }
     func makeUIViewController(context: Context) -> QLPreviewController {

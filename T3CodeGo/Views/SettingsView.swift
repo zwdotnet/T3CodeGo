@@ -122,6 +122,11 @@ struct SettingsView: View {
                 Section(header: Text(active.label)) {
                     Text(active.serverVersion)
                     Text(store.access.map { $0.canOperate ? "可操作" : "只读" } ?? "等待连接")
+                    if let access = store.access {
+                        Label(access.canReadFiles ? "可读取电脑文件和图片" : "需重新配对才能读取电脑文件和图片",
+                              systemImage: access.canReadFiles ? "doc" : "lock")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     Button("重新配对") { panel = .replace }
                     Button("移除这台电脑", role: .destructive) { removing = active }
                 }

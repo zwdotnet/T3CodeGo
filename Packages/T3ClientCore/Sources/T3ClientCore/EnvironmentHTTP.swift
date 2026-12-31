@@ -119,7 +119,7 @@ struct EnvironmentHTTP: Sendable {
         return try await execute(request)
     }
 
-    func exchange(on base: URL, subject: String, key: Data?, access: PairingAccess?) async throws -> TokenResponse {
+    func exchange(on base: URL, subject: String, key: Data?, scopes: [String]?) async throws -> TokenResponse {
         let url = try Endpoint.exchange.url(on: base)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -131,12 +131,12 @@ struct EnvironmentHTTP: Sendable {
         var fields = [
             ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
             ("subject_token", subject),
-            ("subject_token_type", access == nil ? TokenResponse.accessType : "urn:t3:params:oauth:token-type:environment-bootstrap"),
+            ("subject_token_type", scopes == nil ? TokenResponse.accessType : "urn:t3:params:oauth:token-type:environment-bootstrap"),
             ("requested_token_type", TokenResponse.accessType),
             ("client_device_type", "mobile"), ("client_label", "T3CodeGo"), ("client_os", "iOS")
         ]
         // 续期沿用该会话的授权。服务器会拒绝包含 scope 的续期表单。
-        if let access { fields.append(("scope", access.scopes.joined(separator: " "))) }
+        if let scopes { fields.append(("scope", scopes.joined(separator: " "))) }
         let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._*")
         let form = try fields.map { field, value -> String in
             guard let encoded = value.addingPercentEncoding(withAllowedCharacters: safe) else { throw T3Error.invalidLink }
@@ -145,7 +145,7 @@ struct EnvironmentHTTP: Sendable {
         request.httpBody = Data(form.joined(separator: "&").utf8)
         do {
             return try await execute(request)
-        } catch let error as T3Error where access != nil {
+        } catch let error as T3Error where scopes != nil {
             switch error {
             case .sessionExpired, .sessionRevoked: throw T3Error.pairingExpired
             case .invalidResponse, .network, .server: throw T3Error.exchangeUncertain

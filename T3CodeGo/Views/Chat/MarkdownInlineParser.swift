@@ -15,14 +15,19 @@ extension MarkdownParser {
 
     /// 文件链接在 App 内携带路径，用户点击时按当前会话签票。绝不交给手机的文件系统。
     static func linkTarget(_ raw: String, context: LinkContext) -> URL? {
-        let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.last == "\"", let title = target.range(of: " \"", options: .backwards) {
+            target = String(target[..<title.lowerBound])
+        }
+        if target.first == "<" && target.last == ">" { target = String(target.dropFirst().dropLast()) }
         let lower = target.lowercased()
-        guard context.sessionId != nil, !target.hasPrefix("//"),
-              target.hasPrefix("/") || target.hasPrefix("./") || target.hasPrefix("../") || target.hasPrefix("~/") ||
-              target.dropFirst().hasPrefix(":/") || target.dropFirst().hasPrefix(":\\") ||
-              ["media:", "file://", "@file:", "@image:", "sandbox:"].contains(where: lower.hasPrefix) else {
+        let desktopPath = target.dropFirst().hasPrefix(":/") || target.dropFirst().hasPrefix(":\\") ||
+            ["media:", "file://", "@file:", "@image:", "sandbox:"].contains(where: lower.hasPrefix)
+        guard context.sessionId != nil, !target.hasPrefix("//"), !target.hasPrefix("#"), !target.isEmpty else {
             return LinkResolver.resolve(target, context: context)
         }
+        if !desktopPath, let resolved = LinkResolver.resolve(target, context: context) { return resolved }
+        guard desktopPath || target.contains("/") || target.contains("\\") || target.contains(".") else { return nil }
         var components = URLComponents()
         components.scheme = "t3file"
         components.host = "thread"

@@ -279,6 +279,62 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateMedia() {
+        executionTimeAllowance = 300
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "media"
+        app.launch()
+        let card = app.buttons["chat.file.card"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 90))
+        let second = app.buttons["chat.thumbnail.second"]
+        let inline = app.buttons.matching(identifier: "chat.markdown.image")
+        waitForTap(inline.element(boundBy: 1))
+        if !second.isHittable { app.collectionViews["chat.timeline"].swipeDown() }
+        waitForTap(second)
+        waitForTap(card)
+        if pad {
+            let running = app.buttons["thread.t2"]
+            let newest = app.buttons["thread.latest"]
+            let selected = app.buttons["thread.t"]
+            let older = app.buttons["thread.old"]
+            waitForTap(older)
+            XCTAssertLessThan(running.frame.minY, newest.frame.minY)
+            XCTAssertLessThan(newest.frame.minY, selected.frame.minY)
+            XCTAssertLessThan(selected.frame.minY, older.frame.minY)
+            capture("ipad-media")
+            return
+        }
+        capture("iphone-media")
+        second.tap()
+        let close = app.buttons["chat.image.close"]
+        let position = app.staticTexts["chat.image.position"]
+        waitForTap(close)
+        XCTAssertEqual(position.label, "2 / 2")
+        capture("iphone-second")
+        app.swipeRight()
+        wait(for: [expectation(for: NSPredicate(format: "label == '1 / 2'"), evaluatedWith: position)], timeout: 10)
+        capture("iphone-first")
+        app.swipeDown()
+        waitForRemoval(close)
+        let firstInline = inline.element(boundBy: 0)
+        waitForTap(firstInline)
+        firstInline.tap()
+        waitForTap(close)
+        XCTAssertEqual(position.label, "1 / 2")
+        app.swipeLeft()
+        wait(for: [expectation(for: NSPredicate(format: "label == '2 / 2'"), evaluatedWith: position)], timeout: 10)
+        capture("iphone-inline")
+        close.tap()
+        waitForTap(card)
+        card.tap()
+        waitForTap(app.buttons["chat.file.save"])
+        capture("iphone-document")
+    }
+
+    @MainActor
     func testCandidateChatLayout() {
         executionTimeAllowance = 240
         let pad = UIDevice.current.userInterfaceIdiom == .pad

@@ -247,7 +247,10 @@ public actor LiveWorkspace {
         case .receipt(let id, let response):
             if case .failure(let error) = response {
                 if error == .operateDenied, let access {
-                    observe(SessionAccess(canOperate: false, kind: access.kind))
+                    observe(SessionAccess(canOperate: false, kind: access.kind, canReadFiles: access.canReadFiles))
+                } else if error == .fileReadDenied, var limited = access {
+                    limited.canReadFiles = false
+                    observe(limited)
                 } else {
                     revokeIfNeeded(error, epoch)
                 }
@@ -508,8 +511,14 @@ extension LiveWorkspace {
 
     private func observe(_ current: SessionAccess) {
         // 同一条连接只可降权。重新签票并完成订阅后才重新启用写入口。
-        if let previous = access, previous.canOperate && (!current.canOperate || previous.uploads != current.uploads) {
-            access = current
+        guard var limited = access else { return }
+        if limited.canOperate {
+            limited = SessionAccess(canOperate: current.canOperate, kind: limited.kind,
+                                    canReadFiles: limited.canReadFiles, uploads: current.uploads)
+        }
+        limited.canReadFiles = limited.canReadFiles && current.canReadFiles
+        if limited != access {
+            access = limited
             queuePublication()
         }
     }
@@ -665,14 +674,25 @@ extension LiveWorkspace {
         return try await download(ReadAttachment(resource: resource))
     }
 
+    public func download(_ source: ChatFileSource, scope: DeliveryScope) async throws -> URL {
+        switch source {
+        case .computer(let path): return try await download(path: path, scope: scope, inline: false)
+        case .web(let url):
+            guard ChatFileSource.isWebFile(url), scope == DeliveryScope(profile: session.profile, threadId: scope.threadId),
+                  timeline?.threadId == scope.threadId else { throw T3Error.fileUnavailable }
+            return try await AttachmentTransfer.download(url)
+        }
+    }
+
     public func download(path: String, scope: DeliveryScope, inline: Bool) async throws -> URL {
         guard scope == DeliveryScope(profile: session.profile, threadId: scope.threadId),
               timeline?.threadId == scope.threadId else { throw T3Error.threadMismatch }
+        guard access?.canReadFiles == true else { throw T3Error.fileReadDenied }
         let request = try ReadThreadFile(threadId: scope.threadId, path: path, download: !inline)
         let file = try await download(request)
-        guard timeline?.threadId == scope.threadId else {
+        guard timeline?.threadId == scope.threadId, access?.canReadFiles == true else {
             try? FileManager.default.removeItem(at: file)
-            throw T3Error.threadMismatch
+            throw timeline?.threadId == scope.threadId ? T3Error.fileReadDenied : T3Error.threadMismatch
         }
         return file
     }

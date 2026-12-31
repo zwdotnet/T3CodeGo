@@ -39,6 +39,8 @@ struct ThreadReaderView: View {
     @ObservedObject var interactions: InteractionStore
     @ObservedObject var feedback: TurnFeedback
     let mediaReady: Bool
+    let fileAccessDenied: Bool
+    let pairAgain: () -> Void
     let openQueue: () -> Void
     @StateObject private var handle = ChatScrollHandle()
     @StateObject private var signatureCache = CompletedMessageSignatureCache()
@@ -49,7 +51,7 @@ struct ThreadReaderView: View {
     @State private var previewImage: PreviewImagePayload?
     @State private var sheet: ChatModalSheet?
     @State private var fileTask: Task<Void, Never>?
-    @State private var fileIssue: String?
+    @State private var fileIssue: T3Error?
     private let inset: CGFloat = 18
 
     private var sessionKey: String { connection.uuidString + "/" + window.threadId.rawValue }
@@ -108,14 +110,24 @@ struct ThreadReaderView: View {
             expandedGroups.removeAll()
             newMessages = false
             pinned = window.position.pinned
-            fileTask?.cancel()
-            fileTask = nil
+            cancelDownload()
             fileIssue = nil
             sheet = nil
             previewImage = nil
         }
-        .onDisappear { fileTask?.cancel() }
-        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(image: $0.image) }
+        .overlay(alignment: .top) {
+            if fileTask != nil {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在下载文件…")
+                    Button("取消") { cancelDownload() }
+                }
+                .font(.subheadline).padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule()).padding(.top, 8)
+            }
+        }
+        .onDisappear { cancelDownload() }
+        .fullScreenCover(item: $previewImage) { FullscreenImageViewer(payload: $0) }
         .sheet(item: $sheet) { selection in
             switch selection {
             case .step(let entry): ProcessStepDetailSheet(entry: entry, theme: theme)
@@ -123,17 +135,13 @@ struct ThreadReaderView: View {
             case .share(let text): ShareSheet(items: [text])
             case .table(let payload): FullscreenTableSheet(payload: payload, theme: theme, linkContext: address.chatLinkContext)
             case .browser(let request): InAppBrowserSheet(request: request, theme: theme)
-            case .file(let file):
-                NavigationView {
-                    FilePreview(file: file.url)
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { sheet = nil } } }
-                }.navigationViewStyle(.stack)
+            case .file(let file): DownloadedFileSheet(file: file)
             }
         }
         .alert("无法打开文件", isPresented: Binding(get: { fileIssue != nil }, set: { if !$0 { fileIssue = nil } })) {
-            Button("好") { fileIssue = nil }
-        } message: { Text(fileIssue ?? "") }
+            if fileIssue == .fileReadDenied { Button("重新配对", action: pairAgain) }
+            Button("好", role: .cancel) { fileIssue = nil }
+        } message: { Text(fileIssue?.localizedDescription ?? "") }
     }
 
     private var runningSince: Date? {
@@ -141,21 +149,38 @@ struct ThreadReaderView: View {
         return window.runStartedAt ?? feedback.awaitingRunSince ?? feedback.sendingSince
     }
 
+    private func cancelDownload() {
+        fileTask?.cancel()
+        fileTask = nil
+    }
+
     private func openLink(_ url: URL) {
-        if LinkResolver.isWebURL(url), url.user == nil, url.password == nil {
+        if LinkResolver.isWebURL(url), url.user == nil, url.password == nil, !ChatFileSource.isWebFile(url) {
             sheet = .browser(BrowserLaunchRequest(url: url))
             return
         }
-        guard let path = MarkdownParser.threadFilePath(url), fileTask == nil else { return }
+        openFile(url, saveOnly: false)
+    }
+
+    private func openFile(_ url: URL, saveOnly: Bool) {
+        guard fileTask == nil else { return }
+        let source: ChatFileSource
+        if ChatFileSource.isWebFile(url) {
+            source = .web(url)
+        } else {
+            guard let path = MarkdownParser.threadFilePath(url) else { fileIssue = .fileUnavailable; return }
+            guard workspace.access?.canReadFiles != false else { fileIssue = .fileReadDenied; return }
+            source = .computer(path)
+        }
         fileTask = Task {
             defer { if !Task.isCancelled { fileTask = nil } }
             do {
-                let file = try await workspace.download(path: path, in: address)
+                let file = try await workspace.download(source, in: address)
                 defer { try? FileManager.default.removeItem(at: file) }
                 try Task.checkCancellation()
-                sheet = .file(try LocalPreview(file: file, name: path))
+                sheet = .file(try LocalPreview(file: file, name: source.name, saveOnly: saveOnly))
             } catch {
-                if !Task.isCancelled { fileIssue = (error as? T3Error)?.localizedDescription ?? "请检查连接后再试。" }
+                if !Task.isCancelled { fileIssue = error as? T3Error ?? .network }
             }
         }
     }
@@ -210,6 +235,7 @@ struct ThreadReaderView: View {
         style.combine(theme.typography.scaleLevel.rawValue)
         style.combine(theme.typography.fontStyle.rawValue)
         style.combine(theme.typography.oledDarkWeightStepDown)
+        style.combine(fileAccessDenied)
         var visibleRequests = Set<String>()
         var visibleMessages = Set<MessageID>()
         if window.hasMore && !cached {
@@ -335,7 +361,7 @@ struct ThreadReaderView: View {
         let start = steps.first?.startedAt.flatMap(SharedDateFormatters.parseISO8601)
         let end = steps.last?.completedAt.flatMap(SharedDateFormatters.parseISO8601)
         let duration = start.flatMap { beginning in end.map { $0.timeIntervalSince(beginning) } }
-        let images = steps.filter { $0.viewedImagePath != nil || $0.outputImageItem != nil }
+        let images = toolImages(steps)
         let interrupted = steps.contains { $0.status == "interrupted" || $0.status == "cancelled" }
         return VStack(alignment: .leading, spacing: 8) {
             ProcessGroupView(
@@ -351,14 +377,16 @@ struct ThreadReaderView: View {
             if !images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(images) { step in
-                            if let path = step.viewedImagePath {
-                                toolImage(path, source: .file(path))
-                            } else if let item = step.outputImageItem {
-                                ForEach(0..<(step.outputImageCount ?? 0), id: \.self) { index in
-                                    toolImage("tool:\(item.rawValue)/\(index)", source: .toolOutput(item, index))
-                                }
-                            }
+                        ForEach(images.indices, id: \.self) { index in
+                            let item = images[index]
+                            AuthenticatedRemoteImageView(
+                                urlString: item.reference, theme: theme, cacheScope: item.cacheScope,
+                                loadData: { _ in try await item.load() },
+                                onPreview: { present($0, pages: images, index: index) }
+                            )
+                            .id(item.cacheScope + item.reference + (mediaReady ? "#online" : "#cache"))
+                            .accessibilityLabel("预览工具图片")
+                            .accessibilityIdentifier("chat.tool.image")
                         }
                     }
                 }
@@ -366,15 +394,23 @@ struct ThreadReaderView: View {
         }
     }
 
-    private func toolImage(_ key: String, source: ChatImageSource) -> some View {
+    private func toolImages(_ steps: ArraySlice<ReadingItem>) -> [GalleryImage] {
+        var images: [GalleryImage] = []
         let scope = address.chatLinkContext.cacheScope
-        return AuthenticatedRemoteImageView(
-            urlString: key, theme: theme, cacheScope: scope,
-            loadData: { _ in try await workspace.imageData(source: source, in: address) }, onPreview: preview
-        )
-        .id(scope + key + (mediaReady ? "#online" : "#cache"))
-        .accessibilityLabel("预览工具图片")
-        .accessibilityIdentifier("chat.tool.image")
+        for step in steps {
+            if let path = step.viewedImagePath {
+                images.append(GalleryImage(reference: path, cacheScope: scope) { [workspace, address] in
+                    try await workspace.imageData(source: .file(path), in: address)
+                })
+            } else if let item = step.outputImageItem {
+                for index in 0..<(step.outputImageCount ?? 0) {
+                    images.append(GalleryImage(reference: "tool:\(item.rawValue)/\(index)", cacheScope: scope) { [workspace, address] in
+                        try await workspace.imageData(source: .toolOutput(item, index), in: address)
+                    })
+                }
+            }
+        }
+        return images
     }
 
     @ViewBuilder
@@ -389,13 +425,18 @@ struct ThreadReaderView: View {
             }
         case .assistant:
             VStack(alignment: .leading, spacing: 10) {
-                if let files = row.attachments, !files.isEmpty { attachments(files, alignment: .leading, width: width) }
+                if let files = row.attachments, !files.isEmpty {
+                    attachments(files, alignment: .leading, width: width, markdown: row.text)
+                }
                 if !row.text.isEmpty {
                     MarkdownRendererView(
                         markdown: row.text, theme: theme, contentWidth: width, isStreaming: row.streaming && !cached,
                         linkContext: address.chatLinkContext, mediaReady: mediaReady,
                         onLoadImageData: { try await workspace.imageData($0, in: address) },
-                        onPreviewImage: preview, onOpenFullscreenTable: { sheet = .table($0) }, onOpenURL: openLink
+                        onPreviewImage: { image, blockID in
+                            preview(image, selected: .markdown(blockID), files: row.attachments ?? [], markdown: row.text)
+                        }, onOpenFullscreenTable: { sheet = .table($0) }, onOpenURL: openLink,
+                        onSaveFile: { openFile($0, saveOnly: true) }, onPairForFiles: fileAccessDenied ? pairAgain : nil
                     )
                     .equatable()
                     .environment(\.openURL, OpenURLAction { url in openLink(url); return .handled })
@@ -424,24 +465,26 @@ struct ThreadReaderView: View {
     }
 
     @ViewBuilder
-    private func attachments(_ files: [QueuedAttachment], alignment: Alignment, width: CGFloat) -> some View {
+    private func attachments(_ files: [QueuedAttachment], alignment: Alignment, width: CGFloat, markdown: String = "") -> some View {
         // 用户图片和气泡共用右边界。多个附件超宽时仍可水平滚动。
         if alignment == .trailing && files.count == 1 {
-            attachmentRow(files).frame(maxWidth: .infinity, alignment: .trailing)
+            attachmentRow(files, markdown: markdown).frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                attachmentRow(files).frame(minWidth: width, alignment: alignment)
+                attachmentRow(files, markdown: markdown).frame(minWidth: width, alignment: alignment)
             }
             .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func attachmentRow(_ files: [QueuedAttachment]) -> some View {
+    private func attachmentRow(_ files: [QueuedAttachment], markdown: String) -> some View {
         HStack(spacing: 8) {
             ForEach(files) { file in
                 if file.isImage {
                     MessageImageThumbnail(workspace: workspace, scope: address, id: file.id, name: file.name,
-                                          mimeType: file.mimeType, theme: theme, onPreview: preview)
+                                          mimeType: file.mimeType, theme: theme) { image in
+                        preview(image, selected: .attachment(file.id), files: files, markdown: markdown)
+                    }
                         .id(address.chatLinkContext.cacheScope + file.id + (mediaReady ? "#online" : "#cache"))
                 } else {
                     AttachmentLink(workspace: workspace, scope: address, id: file.id, name: file.name, mimeType: file.mimeType)
@@ -450,9 +493,36 @@ struct ThreadReaderView: View {
         }
     }
 
-    private func preview(_ image: UIImage) {
+    private enum SelectedImage {
+        case attachment(String)
+        case markdown(Int)
+    }
+
+    // 按该条消息的显示顺序合并附件与正文图，重复的 Markdown 地址按块 ID 定位。
+    private func preview(_ image: UIImage, selected: SelectedImage, files: [QueuedAttachment], markdown: String) {
+        var pages: [GalleryImage] = []
+        var index: Int?
+        for file in files where file.isImage {
+            if case .attachment(let id) = selected, id == file.id { index = pages.count }
+            pages.append(.attachment(id: file.id, name: file.name, mimeType: file.mimeType, workspace: workspace, scope: address))
+        }
+        if !markdown.isEmpty {
+            let blocks = MarkdownRendererView.blocks(for: markdown, isStreaming: false)
+            for case .image(let blockID, _, let raw) in blocks {
+                let reference = raw.hasPrefix("//") ? "https:" + raw : raw
+                if fileAccessDenied, case .file = try? ChatImageSource(reference) { continue }
+                if case .markdown(let id) = selected, id == blockID { index = pages.count }
+                pages.append(GalleryImage(reference: reference, cacheScope: address.chatLinkContext.cacheScope) { [workspace, address] in
+                    try await workspace.imageData(reference, in: address)
+                })
+            }
+        }
+        if let index { present(image, pages: pages, index: index) }
+    }
+
+    private func present(_ image: UIImage, pages: [GalleryImage], index: Int) {
         guard address == workspace.composer.scope else { return }
-        previewImage = PreviewImagePayload(image: image)
+        previewImage = PreviewImagePayload(pages: pages, index: index, image: image)
     }
 }
 
