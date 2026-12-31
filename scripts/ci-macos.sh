@@ -10,6 +10,10 @@ esac
 candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
+    if [[ "$focus" == chat-ui ]]; then
+        # 包用例已通过，底座或宿主单独修复时只构建设备并采集会话截图。
+        if [[ "$lane" == device ]]; then focus=build; else focus=chat; fi
+    fi
     if [[ "$lane" == device && "$focus" == panels ]]; then focus=build; fi
     if [[ "${CHAT_ONLY:-false}" == true || "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then
         echo '候选定点验证须单独选择' >&2
