@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       candidate_case:
-        description: 候选定点复验，可选 attention（回复、关注与多选）、media（文件、图集与排序）、chat（会话与图片）、chat-ui（打包与会话界面）、layout（仅消息布局与定位）、build、storage、ui、panels 或单个方法名
+        description: 候选定点复验，可选 attention（回复、关注、多选与队列）、attention-ui（打包与关注会话界面）、media（文件、图集与排序）、chat（会话与图片）、chat-ui（打包与会话界面）、layout（仅消息布局与定位）、build、storage、ui、panels 或单个方法名
         type: string
         default: ''
   pull_request:

@@ -10,7 +10,8 @@ esac
 candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
-    if [[ "$focus" == attention && "$lane" != device ]]; then focus=testCandidateAttention; fi
+    if [[ "$focus" == attention-ui && "$lane" == device ]]; then focus=build; fi
+    if [[ ( "$focus" == attention || "$focus" == attention-ui ) && "$lane" != device ]]; then focus=testCandidateAttention; fi
     if [[ "$focus" == media && "$lane" != device ]]; then focus=testCandidateMedia; fi
     if [[ "$focus" == chat-ui ]]; then
         # 包用例已通过，底座或宿主单独修复时只构建设备并采集会话截图。

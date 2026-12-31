@@ -349,8 +349,10 @@ struct WorkspaceSidebar: View {
                 }
                 Spacer(minLength: 0)
                 if let date = thread.updatedDate {
-                    Text(date, style: .relative).lineLimit(1).font(.caption2).foregroundColor(theme.textTertiary)
-                        .frame(maxWidth: 68, alignment: .trailing)
+                    let session = SessionSummary(id: thread.id.rawValue, lastActive: date.timeIntervalSince1970)
+                    Text(session.relativeTimeString)
+                        .font(.system(size: 11.5)).monospacedDigit()
+                        .foregroundColor(theme.textTertiary).fixedSize()
                 }
             }
             .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: attentionProject == nil ? 38 : 50, alignment: .leading)
