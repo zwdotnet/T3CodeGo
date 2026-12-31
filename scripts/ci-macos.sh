@@ -10,8 +10,10 @@ esac
 candidate=${CANDIDATE_ONLY:-false}
 focus=${CANDIDATE_CASE:-}
 if [[ "$candidate" == true ]]; then
-    if [[ "$focus" == attention-ui && "$lane" == device ]]; then focus=build; fi
-    if [[ ( "$focus" == attention || "$focus" == attention-ui ) && "$lane" != device ]]; then focus=testCandidateAttention; fi
+    if [[ "$focus" == attention-ui ]]; then
+        if [[ "$lane" == device ]]; then focus=build; else focus=testCandidateQueuedAttachments; fi
+    fi
+    if [[ "$focus" == attention && "$lane" != device ]]; then focus=testCandidateAttention; fi
     if [[ "$focus" == media && "$lane" != device ]]; then focus=testCandidateMedia; fi
     if [[ "$focus" == chat-ui ]]; then
         # 包用例已通过，底座或宿主单独修复时只构建设备并采集会话截图。
@@ -181,7 +183,7 @@ if [[ "$candidate" == true && "$lane" == ipad ]]; then
     defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
 fi
 xcrun simctl bootstatus "$udid" -b
-if [[ "$candidate" == true && "$focus" == testCandidateAttention && "$lane" == iphone ]]; then
+if [[ "$candidate" == true && "$focus" == testCandidateQueuedAttachments && "$lane" == iphone ]]; then
     assets=T3CodeGo/Resources/Assets.xcassets
     xcrun simctl addmedia "$udid" "$assets/AppMark.imageset/AppMark.png" "$assets/AppIcon.appiconset/Icon-60@3x.png"
 fi
@@ -236,7 +238,7 @@ if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "$candidate" == true ]]; then
     # 任一用例中断时也先取回已经生成的截图，复验只选失败项。
     trap 'collect_candidate interrupted' EXIT
-    if [[ "${GITHUB_ACTIONS:-}" == true && "$lane" == ipad && "$focus" == testCandidateWorkspace ]]; then
+    if [[ "${GITHUB_ACTIONS:-}" == true && "$lane" == ipad && ( "$focus" == testCandidateWorkspace || "$focus" == testCandidateQueuedAttachments ) ]]; then
         sample_workspace_launch &
         launch_sampler=$!
     elif [[ "${GITHUB_ACTIONS:-}" == true && ( "$focus" == panels || "$focus" == testCandidate* ) ]]; then

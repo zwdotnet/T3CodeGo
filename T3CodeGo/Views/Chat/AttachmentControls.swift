@@ -174,9 +174,16 @@ final class AttachmentTransferStore: ObservableObject {
         try Task.checkCancellation()
         if reference.type == .image {
             let key = DiskImageCache.cacheKey(for: scope.attachmentCacheScope + "|attachment:" + reference.id)
-            if let data = try? Data(contentsOf: file, options: .mappedIfSafe) {
-                DiskImageCache.shared.storeData(data, forKey: key)
-            }
+            // 草稿发布后缩略图会立即读缓存。在后台完成写入，再释放临时文件、交付附件。
+            await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return }
+                let cache = DiskImageCache.shared
+                cache.storeDataSync(data, key: key)
+                if let thumbnail = DiskImageCache.downsample(data: data, maxPixelSize: 320) {
+                    cache.storeInMemory(thumbnail, forKey: key, maxPixelSize: 320)
+                }
+            }.value
+            try Task.checkCancellation()
         }
         return reference
     }

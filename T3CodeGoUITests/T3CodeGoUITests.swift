@@ -279,7 +279,7 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
-    func testCandidateAttention() throws {
+    func testCandidateAttention() {
         executionTimeAllowance = 720
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -307,26 +307,6 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertFalse(finished.exists)
             XCTAssertEqual(app.staticTexts["navigation.title"].label, "校对画册目录")
             capture("ipad-read")
-            running.tap()
-            // 先等新会话的输入框和异步附件，切换中的旧侧栏不能作为已读判据。
-            XCTAssertTrue(app.buttons["composer.interrupt"].waitForExistence(timeout: 180))
-            XCTAssertTrue(app.buttons["chat.thumbnail.input"].waitForExistence(timeout: 120))
-            XCTAssertFalse(app.buttons["sidebar.attention"].exists)
-            let process = app.buttons["chat.process.2:t2first"]
-            let sendNow = app.buttons["inline.sendNow.next"]
-            XCTAssertTrue(sendNow.isEnabled)
-            capture("ipad-running")
-            XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.process.'")).count, 1)
-            XCTAssertTrue(process.label.contains("正在执行"))
-            XCTAssertLessThan(process.frame.maxY, sendNow.frame.minY)
-            XCTAssertEqual(times.count, 0)
-            XCTAssertFalse(app.buttons["chat.reply.copy"].exists)
-            app.buttons["interactions.queue"].tap()
-            XCTAssertTrue(app.buttons["queue.sendNow.next"].waitForExistence(timeout: 120))
-            XCTAssertTrue(app.buttons["queue.sendNow.next"].isEnabled)
-            XCTAssertTrue(app.buttons["queue.edit.next"].exists)
-            XCTAssertTrue(app.buttons["queue.cancel.next"].exists)
-            capture("ipad-send-now")
         } else {
             capture("iphone-stages")
             app.buttons["navigation.drawer"].tap()
@@ -336,7 +316,48 @@ final class T3CodeGoUITests: XCTestCase {
             section.tap()
             waitForRemoval(app.buttons["attention.thread.book"])
             app.buttons["thread.t"].tap()
-            app.buttons["composer.more"].tap()
+        }
+    }
+
+    @MainActor
+    func testCandidateQueuedAttachments() throws {
+        executionTimeAllowance = 720
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "attention"
+        app.launch()
+        if pad {
+            let running = app.buttons["attention.thread.t2"]
+            XCTAssertTrue(running.waitForExistence(timeout: 180))
+            XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 120))
+            capture("ipad-before-queue")
+            running.tap()
+            // 先等新会话的输入框和异步附件，切换中的旧侧栏不能作为已读判据。
+            XCTAssertTrue(app.buttons["composer.interrupt"].waitForExistence(timeout: 180))
+            XCTAssertTrue(app.buttons["chat.thumbnail.input"].waitForExistence(timeout: 120))
+            XCTAssertFalse(running.exists)
+            capture("ipad-running")
+            let process = try app.buttons["chat.process.2:t2first"].snapshot()
+            let sendNow = try app.buttons["inline.sendNow.next"].snapshot()
+            let processCount = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.process.'")).count
+            XCTAssertFalse(app.staticTexts["chat.reply.time"].exists)
+            XCTAssertFalse(app.buttons["chat.reply.copy"].exists)
+            app.buttons["interactions.queue"].tap()
+            XCTAssertTrue(app.buttons["queue.sendNow.next"].waitForExistence(timeout: 120))
+            capture("ipad-send-now")
+            XCTAssertEqual(processCount, 1)
+            XCTAssertTrue(process.label.contains("正在执行"))
+            XCTAssertLessThan(process.frame.maxY, sendNow.frame.minY)
+            XCTAssertTrue(sendNow.isEnabled)
+            XCTAssertTrue(app.buttons["queue.sendNow.next"].isEnabled)
+            XCTAssertTrue(app.buttons["queue.edit.next"].exists)
+            XCTAssertTrue(app.buttons["queue.cancel.next"].exists)
+        } else {
+            let more = app.buttons["composer.more"]
+            XCTAssertTrue(more.waitForExistence(timeout: 150))
+            more.tap()
             let photos = app.buttons["composer.photos"]
             XCTAssertTrue(photos.waitForExistence(timeout: 90))
             photos.tap()
@@ -347,6 +368,12 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertLessThan(first.frame.minX, second.frame.minX)
             XCTAssertTrue(app.buttons["composer.send"].isEnabled)
             capture("iphone-photos")
+            // 失败占位也是按钮。实际打开第二张并核对页码，才能证明缩略图确实可用。
+            second.tap()
+            let page = app.staticTexts["chat.image.position"]
+            XCTAssertTrue(page.waitForExistence(timeout: 90))
+            XCTAssertEqual(page.label, "2 / 2")
+            capture("iphone-draft-preview")
         }
     }
 
@@ -356,7 +383,7 @@ final class T3CodeGoUITests: XCTestCase {
                                                     ["Done", "完成"])).firstMatch
         let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 90) || add.exists)
-        // 系统照片网格跨进程加载。按一次快照中的实际位置选取相邻两格，避免逐个查询所有缩略图。
+        // 系统照片网格跨进程加载。按一次快照中的实际位置选取同一行的两格，避免逐个查询所有缩略图。
         let screen = app.frame
         var tiles: [CGRect] = []
         var nodes = [try app.snapshot()]
@@ -370,9 +397,8 @@ final class T3CodeGoUITests: XCTestCase {
             tiles.append(frame)
         }
         tiles.sort { $0.minY == $1.minY ? $0.minX < $1.minX : $0.minY < $1.minY }
-        guard let first = tiles.first(where: { left in
-            tiles.contains { abs($0.midY - left.midY) < 4 && abs($0.minX - left.maxX) < 8 }
-        }), let second = tiles.first(where: { abs($0.midY - first.midY) < 4 && abs($0.minX - first.maxX) < 8 }) else {
+        guard let first = tiles.first,
+              let second = tiles.last(where: { abs($0.midY - first.midY) < 4 && $0.minX > first.midX }) else {
             capture("iphone-picker-unavailable")
             XCTFail("系统照片网格中找不到两张可选图片")
             return
