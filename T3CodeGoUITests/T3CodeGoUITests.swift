@@ -305,6 +305,15 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertLessThan(newest.frame.minY, selected.frame.minY)
             XCTAssertLessThan(selected.frame.minY, older.frame.minY)
             capture("ipad-media")
+            card.tap()
+            let save = app.buttons["chat.file.save"]
+            waitForTap(save)
+            captureDocument(in: app, name: "ipad-document")
+            save.tap()
+            // 系统文件选择器在单独的进程中加载，等待其按钮出现在辅助功能树中。
+            let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
+            if !cancel.waitForExistence(timeout: 20) { print("请按原图核对系统存储页") }
+            capture("ipad-export")
             return
         }
         capture("iphone-media")
@@ -331,7 +340,16 @@ final class T3CodeGoUITests: XCTestCase {
         waitForTap(card)
         card.tap()
         waitForTap(app.buttons["chat.file.save"])
-        capture("iphone-document")
+        captureDocument(in: app, name: "iphone-document")
+    }
+
+    @MainActor
+    private func captureDocument(in app: XCUIApplication, name: String) {
+        // Quick Look 异步渲染。部分系统只把整页暴露给辅助功能，仍需留原图复审。
+        let title = NSPredicate(format: "label CONTAINS %@", "山景画册")
+        let page = app.descendants(matching: .any).matching(title).firstMatch
+        if !page.waitForExistence(timeout: 20) { print("请按原图核对 PDF 正文") }
+        capture(name)
     }
 
     @MainActor

@@ -22,7 +22,7 @@ CAPTURES = {
         'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
-        'testCandidateMedia': ['media'],
+        'testCandidateMedia': ['media', 'document', 'export'],
         'testChatPreview': ['standard', 'long'],
         'testCandidateWorkspace': ['streaming', 'approval'],
         'testCandidateChatLayout': ['conversation', 'process'],
