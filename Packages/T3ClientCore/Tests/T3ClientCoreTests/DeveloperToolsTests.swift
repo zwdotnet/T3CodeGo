@@ -246,7 +246,7 @@ final class DeveloperToolsTests: XCTestCase {
         XCTAssertThrowsError(try nav.apply(external, profile: host)) { XCTAssertEqual($0 as? T3Error, .previewOrigin) }
         XCTAssertThrowsError(try nav.apply(event(7), profile: host)) { XCTAssertEqual($0 as? T3Error, .previewGone) }
         XCTAssertThrowsError(try nav.apply(event(8, type: "failed"), profile: host)) { XCTAssertEqual($0 as? T3Error, .previewLoad) }
-        XCTAssertThrowsError(try PreviewMessage(type: "hostSetup").check()) { XCTAssertEqual($0 as? T3Error, .previewSetup) }
-        XCTAssertThrowsError(try PreviewMessage(type: "unavailable").check()) { XCTAssertEqual($0 as? T3Error, .previewUnavailable) }
+        XCTAssertThrowsError(try T3ClientCore.PreviewMessage(type: "hostSetup").check()) { XCTAssertEqual($0 as? T3Error, .previewSetup) }
+        XCTAssertThrowsError(try T3ClientCore.PreviewMessage(type: "unavailable").check()) { XCTAssertEqual($0 as? T3Error, .previewUnavailable) }
     }
 }

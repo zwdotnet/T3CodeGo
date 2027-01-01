@@ -13,6 +13,9 @@ if [[ "$candidate" == true ]]; then
     if [[ "$focus" == attention-ui ]]; then
         if [[ "$lane" == device ]]; then focus=build; else focus=testCandidateQueuedAttachments; fi
     fi
+    if [[ "$focus" == tools-ui ]]; then
+        if [[ "$lane" == device ]]; then focus=build; else focus=testCandidateDeveloperTools; fi
+    fi
     if [[ "$focus" == attention && "$lane" != device ]]; then focus=testCandidateAttention; fi
     if [[ "$focus" == media && "$lane" != device ]]; then focus=testCandidateMedia; fi
     if [[ "$focus" == chat-ui ]]; then
