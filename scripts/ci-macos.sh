@@ -70,6 +70,9 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == testCandidateNotifications ]]; then
+            package_test+=(--filter NotificationTests)
+            expected=2
         elif [[ "$focus" == testCandidateSidebarActivity ]]; then
             package_test+=(--filter 'ConversationActivityTests/test(Attention|Projects)')
             expected=2
@@ -268,6 +271,9 @@ for suite in "${suites[@]}"; do
             group=CandidateStorageTests
             if [[ "$suite" == T3CodeGoUITests ]]; then group=T3CodeGoUITests; fi
             selections=(-only-testing:"$suite/$group/$focus")
+            if [[ "$focus" == testCandidateNotifications && "$lane" == iphone ]]; then
+                selections+=(-only-testing:T3CodeGoTests/InteractionTests/testNotificationChoicesRequireUnlockAndSubmitOnlyOnce)
+            fi
         elif [[ "$suite" == T3CodeGoTests ]]; then
             selected=candidate-storage
             selections=(-only-testing:T3CodeGoTests/CandidateStorageTests/testPreviousOutboxKeepsDraftIDsAndDispatchModesAcrossUpgrade

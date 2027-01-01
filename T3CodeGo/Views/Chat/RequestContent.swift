@@ -93,14 +93,7 @@ struct RequestContent: View {
     }
 
     private func approvalTitle(_ prompt: ApprovalPrompt) -> String {
-        let name: String
-        switch prompt.requestKind {
-        case "command": name = "执行命令"
-        case "file-change": name = "修改文件"
-        case "file-read": name = "读取文件"
-        case "mcp-elicitation": name = "工具请求"
-        default: name = "申请权限"
-        }
+        let name = ApprovalPrompt.actionName(prompt.requestKind)
         return prompt.appName.map { name + " · " + $0 } ?? name
     }
 

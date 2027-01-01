@@ -320,6 +320,37 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateNotifications() {
+        executionTimeAllowance = 360
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "notifications"
+        app.launch()
+        let done = app.buttons["interactions.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 150))
+        XCTAssertTrue(app.buttons["approval.check.accept"].waitForExistence(timeout: 60))
+        XCTAssertTrue(app.buttons["approval.check.decline"].isEnabled)
+        XCTAssertFalse(app.buttons["approval.check.acceptForSession"].exists)
+        capture(device + "-notification-request")
+        done.tap()
+        let title = app.staticTexts["navigation.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 60))
+        XCTAssertEqual(title.label, "修复列表滚动位置")
+        if !pad { app.buttons["navigation.drawer"].tap() }
+        let settings = app.buttons["sidebar.settings"]
+        waitForTap(settings)
+        settings.tap()
+        let toggle = app.switches.matching(identifier: "settings.notifications").firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 60))
+        XCTAssertTrue(toggle.isEnabled)
+        XCTAssertEqual(toggle.value as? String, "0")
+        capture(device + "-notification-settings")
+    }
+
+    @MainActor
     func testCandidateSidebarActivity() {
         executionTimeAllowance = 480
         let pad = UIDevice.current.userInterfaceIdiom == .pad

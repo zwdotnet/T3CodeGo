@@ -1,3 +1,4 @@
+import AgentAppCore
 import Combine
 import Foundation
 import T3ClientCore
@@ -214,6 +215,26 @@ final class InteractionStore: ObservableObject {
     func submit(_ command: InteractionCommand, in address: DeliveryScope) {
         guard canAct(command.target) else { return }
         send(command, in: address)
+    }
+
+    func submitNotification(_ context: ApprovalNotificationContext, choice: String, thread: ThreadListing) {
+        guard let scope, context.isCanonical, context.serverId == scope.connectionId.uuidString,
+              context.sessionId == scope.threadId.rawValue, thread.id == scope.threadId, !thread.isSubagent,
+              let pending = thread.pendingRuntimeRequest, pending.id == context.approvalId,
+              let request = requests.first(where: { $0.id == context.approvalId }) else {
+            notice = "该审批已处理或失效，请查看最新请求。"
+            return
+        }
+        guard local.attempts[.request(request.id)] == nil else { return }
+        guard canAct(.request(request.id)), local.replies[request.id] == nil,
+              let revision = context.revision, context.choices.contains(choice),
+              let approval = NotificationApproval(scope: scope, summary: pending, request: request, canOperate: canOperate),
+              approval.choices == context.choices, let command = approval.decision(choice, matching: revision) else {
+            notice = "审批状态已变化，请在会话中核对。"
+            return
+        }
+        // 与卡片共用一次提交、发送前快照复核和等待服务端确认的状态。
+        submit(command, in: scope)
     }
 
     func retry(_ target: InteractionID, in address: DeliveryScope) {

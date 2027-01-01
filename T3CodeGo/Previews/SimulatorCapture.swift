@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography, media, attention, sidebar
+    case pairing, connected, offline, conversation, typography, media, attention, sidebar, notifications
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -36,6 +36,7 @@ enum SimulatorCapture: String {
         switch self {
         case .attention: projects = Self.attentionShell
         case .sidebar: projects = Self.sidebarShell
+        case .notifications: projects = Self.notificationShell
         default: projects = chat ? Self.chatShell : Self.shell
         }
         let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data(projects.utf8))
@@ -45,6 +46,7 @@ enum SimulatorCapture: String {
         case .media: source = Self.mediaThread
         case .attention: source = Self.stages
         case .sidebar: source = Self.thinking
+        case .notifications: source = Self.empty
         case .typography: source = Self.typographyThread
         default: source = Self.thread
         }
@@ -75,6 +77,7 @@ enum SimulatorCapture: String {
             try alternateShell.apply(JSONDecoder().decode(ShellChange.self, from: Data(Self.sidebarCompletion.utf8)))
             others = [Self.finishedThread]
         case .attention: others = [Self.runningStage, Self.finishedThread]
+        case .notifications: others = [Self.thread]
         default: others = [chat ? Self.thinking : Self.empty]
         }
         let alternatives = try others.map { json -> LiveUpdate in
@@ -84,6 +87,10 @@ enum SimulatorCapture: String {
                               loadingHistory: false, historyIssue: nil)
         }
         store.showCapture(profile, update: update, models: models, alternatives: alternatives)
+        if self == .notifications {
+            // 模拟冷启动时先收到通知点击，随后才创建根视图。只打开会话，不授权、不发命令。
+            WorkspaceNotifications.shared.route(profile.id.uuidString, "t", decision: nil)
+        }
         return (check, store)
     }
 
@@ -322,6 +329,15 @@ enum SimulatorCapture: String {
         {"id":"reasoningEffort","role":"reasoning","label":"推理强度","type":"select","currentValue":"medium",
          "options":[{"id":"low","label":"低"},{"id":"medium","label":"中"},{"id":"high","label":"高"}]}]}},
         {"slug":"studio-mini","name":"Studio Mini"}]}]}
+    """#
+
+    private static let notificationShell = #"""
+    {"snapshotSequence":20,"projects":[{"id":"p","title":"阅读器","workspaceRoot":"/workspace/Reader"}],
+     "threads":[
+        {"id":"t","projectId":"p","title":"修复列表滚动位置","status":"waiting","activeRunId":"r",
+         "pendingRuntimeRequest":{"id":"check","kind":"command","createdAt":"2026-12-29T00:00:00Z"},"updatedAt":"2026-12-29T00:00:00Z"},
+        {"id":"t2","projectId":"p","title":"适配深色模式","status":"idle","updatedAt":"2026-12-28T00:00:00Z"}],
+     "archivedThreads":[]}
     """#
 
     private static let shell = #"""

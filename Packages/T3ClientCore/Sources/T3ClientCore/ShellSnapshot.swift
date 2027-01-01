@@ -9,7 +9,12 @@ public struct ProjectSummary: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
-    public struct PendingRequest: Codable, Equatable, Sendable { public let kind: String }
+    public struct PendingRequest: Codable, Equatable, Sendable {
+        // 旧版侧栏缓存只保留了 kind，恢复时仍可展示等待状态。
+        public let id: String?
+        public let kind: String
+        public let createdAt: String?
+    }
     public struct Lineage: Codable, Equatable, Sendable {
         public let relationshipToParent: String?
         public let parentThreadId: ThreadID?

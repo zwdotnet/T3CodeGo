@@ -28,8 +28,8 @@ struct ThreadRun: Decodable, Sendable {
     }
 }
 
-struct RuntimeRequest: Decodable, Equatable, Sendable {
-    struct Capability: Decodable, Equatable, Sendable {
+struct RuntimeRequest: Codable, Equatable, Sendable {
+    struct Capability: Codable, Equatable, Sendable {
         let type: String
         let providerSessionId: String?
         let supportsFeedback: Bool?

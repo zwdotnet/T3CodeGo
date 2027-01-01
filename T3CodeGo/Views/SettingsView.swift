@@ -28,7 +28,10 @@ struct AppMark: View {
 struct SettingsView: View {
     @ObservedObject var store: WorkspaceStore
     let check: StorageCheck
+    @ObservedObject var notifications = WorkspaceNotifications.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @State private var panel: Panel?
     @State private var removing: ConnectionProfile?
     var appearance = AppearancePreferences()
@@ -47,6 +50,24 @@ struct SettingsView: View {
                         row("电脑管理", "已保存 \(store.directory.profiles.count) 台 · 添加、切换与配对", icon: "server.rack")
                     }
                     .accessibilityIdentifier("settings.devices")
+                }
+                Section(header: Text("通知")) {
+                    Toggle(isOn: Binding(get: { notifications.enabled }, set: { value in
+                        Task { await notifications.setEnabled(value) }
+                    })) {
+                        row("后台通知与快捷审批", "切到后台后短时间内提醒任务完成和待处理请求。快捷审批需解锁。", icon: "bell.badge")
+                    }
+                    .accessibilityIdentifier("settings.notifications")
+                    .disabled(notifications.requesting)
+                    if notifications.denied {
+                        Button("在系统设置中允许通知") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                        .accessibilityIdentifier("settings.notifications.system")
+                    }
+                }
+                .task(id: scenePhase) {
+                    if scenePhase == .active { await notifications.checkPermission() }
                 }
                 Section(header: Text("外观与排版")) {
                     Picker(selection: appearance.$scheme) {

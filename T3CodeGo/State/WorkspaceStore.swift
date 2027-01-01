@@ -65,7 +65,8 @@ final class WorkspaceStore: ObservableObject {
     private var generation = UUID()
     private var restoreSelection = false
     private var started = false
-    private var suspended = false
+    @Published private(set) var suspended = false
+    private var pendingDecision: WorkspaceNotifications.Decision?
     private var networkWasDown = false
 
     var active: ConnectionProfile? { directory.active }
@@ -91,6 +92,9 @@ final class WorkspaceStore: ObservableObject {
         guard connection == active?.id, !changingConnection, !suspended, !cachedWindow,
               window?.threadId == listing.id, thread == listing, case .completed? = workspace?.attention(for: listing) else { return }
         workspace?.markRead(listing)
+        if WorkspaceNotifications.shared.enabled {
+            NotificationActionManager.shared.clearCompletionNotification(serverId: connection.uuidString, sessionId: listing.id.rawValue)
+        }
         shellChanged = true
         writeCheckpoint()
     }
@@ -141,6 +145,10 @@ final class WorkspaceStore: ObservableObject {
     private func networkChanged(down: Bool) {
         let restored = networkWasDown && !down
         networkWasDown = down
+        if down {
+            pendingDecision = nil
+            if suspended { finishBackground() }
+        }
         guard active != nil, !changingConnection, !suspended else { return }
         if down {
             composer.disconnect(offline: true)
@@ -161,14 +169,35 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    private var hasBackgroundWork: Bool {
+        composer.sending != nil || composer.committing || composer.feedback.sendingSince != nil ||
+            composer.feedback.awaitingRunSince != nil || composer.interruptible != nil ||
+            workspace?.snapshot.threads.contains { !$0.isSubagent && ($0.isExecuting || $0.waitingForInput) } == true
+    }
+
     func suspend() {
+        guard !suspended else { return }
         suspended = true
+        pendingDecision = nil
+        _ = WorkspaceNotifications.shared.takeDestination()
+        writeCheckpoint()
+        if WorkspaceNotifications.shared.enabled, livePhase == .synchronized, hasBackgroundWork, !networkWasDown,
+           NotificationActionManager.shared.beginBackgroundGraceTask(reason: "AgentStreaming", onExpiration: { [weak self] in
+               self?.finishBackground()
+           }) { return }
+        finishBackground()
+    }
+
+    private func finishBackground() {
+        guard suspended else { return }
         cancelLoad()
         access = nil
+        WorkspaceNotifications.shared.endBackground()
     }
 
     func resume() {
         guard suspended else { return }
+        WorkspaceNotifications.shared.endBackground()
         suspended = false
         refresh()
     }
@@ -196,6 +225,7 @@ final class WorkspaceStore: ObservableObject {
     private func changeConnection(_ operation: () async throws -> ConnectionDirectory) async throws {
         guard !changingConnection else { throw CancellationError() }
         changingConnection = true
+        if active != nil { WorkspaceNotifications.shared.reset() }
         cancelLoad()
         clearMemoryCache()
         await session?.close()
@@ -287,6 +317,24 @@ final class WorkspaceStore: ObservableObject {
         load(refreshShell: false, selection: selected, resetHistory: window?.threadId == listing.id && needsNewBoundary)
     }
 
+    func openNotification(_ destination: WorkspaceNotifications.Destination) -> Bool {
+        guard destination.connection == active?.id, !suspended, !changingConnection, !offline,
+              livePhase == .synchronized, let listing = workspace?.snapshot.threads.first(where: { $0.id == destination.thread }),
+              !listing.isSubagent else { return false }
+        open(listing)
+        pendingDecision = destination.decision
+        if livePhase == .synchronized { handlePendingDecision() }
+        return true
+    }
+
+    private func handlePendingDecision() {
+        guard let decision = pendingDecision else { return }
+        pendingDecision = nil
+        guard !suspended, WorkspaceNotifications.shared.enabled, UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable, let thread, window?.threadId == thread.id else { return }
+        interactions.submitNotification(decision.context, choice: decision.choice, thread: thread)
+    }
+
     private func switchThread(_ target: ThreadListing, selected: CachedWorkspace, profile: ConnectionProfile, source: LiveWorkspace) {
         let key = DeliveryScope(profile: profile, threadId: target.id)
         let prepared = prefetch?.scope == key ? prefetch?.task : nil
@@ -328,6 +376,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func cancelLoad(keepChannel: Bool = false) {
+        pendingDecision = nil
         writeCheckpoint()
         modelTask?.cancel()
         modelTask = nil
@@ -420,6 +469,10 @@ final class WorkspaceStore: ObservableObject {
             offline = networkWasDown
             let fresh = CachedWorkspace(snapshot: result.snapshot, projectId: workspace?.projectId,
                                         threadId: workspace?.threadId, previous: workspace)
+            if let previous = workspace?.snapshot {
+                WorkspaceNotifications.shared.update(from: previous, to: result.snapshot, session: session,
+                                                     inBackground: false, timeline: nil, canOperate: false)
+            }
             if fresh.threadId != window?.threadId || fresh.projectId != window?.projectId {
                 window = nil
                 cachedWindow = false
@@ -467,6 +520,13 @@ final class WorkspaceStore: ObservableObject {
 
     private func receive(_ update: LiveUpdate) {
         guard let previous = workspace else { return }
+        if update.phase == .reconnecting {
+            pendingDecision = nil
+            if suspended {
+                finishBackground()
+                return
+            }
+        }
         if let target = update.openingThreadId {
             guard target == previous.threadId else { return }
             if previous.snapshot.snapshotSequence != update.shell.snapshotSequence {
@@ -520,6 +580,7 @@ final class WorkspaceStore: ObservableObject {
                 let address = DeliveryScope(profile: active, threadId: timeline.threadId)
                 composer.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
                 interactions.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
+                handlePendingDecision()
             } else if phaseChanged || changedWindow {
                 composer.disconnect(offline: disconnected)
                 interactions.disconnect()
@@ -530,6 +591,15 @@ final class WorkspaceStore: ObservableObject {
         }
         let cached = disconnected && window != nil
         if cachedWindow != cached { cachedWindow = cached }
+        if let session, !disconnected, update.phase == .synchronized {
+            WorkspaceNotifications.shared.update(from: previous.snapshot, to: update.shell, session: session,
+                                                 inBackground: suspended, timeline: update.timeline,
+                                                 canOperate: nextAccess?.canOperate == true)
+            if suspended, !hasBackgroundWork {
+                finishBackground()
+                return
+            }
+        }
         if changedBoundary || disconnected {
             writeCheckpoint()
         } else if (shellChanged || windowChanged) && checkpointTimer == nil {
@@ -611,6 +681,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func failed(_ error: T3Error, for id: UUID) async {
+        if suspended { WorkspaceNotifications.shared.endBackground() }
         cancelLoad()
         issue = error
         cachedWindow = window != nil
@@ -621,6 +692,7 @@ final class WorkspaceStore: ObservableObject {
             offline = true
         case .readDenied, .environmentChanged, .sessionExpired, .sessionRevoked, .sessionChanged,
              .keychain, .proofRejected, .redirect, .unsupportedVersion:
+            WorkspaceNotifications.shared.reset()
             clearMemoryCache()
             access = nil
             workspace = nil

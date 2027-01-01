@@ -159,6 +159,7 @@ public struct InteractionCommand: RPCPayload, Equatable {
     public let target: InteractionID
     let originalQueue: QueuedMessage?
     let originalRequest: PendingRequest?
+    var notificationRequest: ThreadListing.PendingRequest?
     private let type: String
     private let runId: RunID?
     private let queuedRunId: RunID?
@@ -253,6 +254,10 @@ extension ThreadTimeline {
     func matches(_ command: InteractionCommand, in shell: ShellSnapshot) -> Bool {
         let controls = controls(in: shell)
         guard !controls.archived, command.matches(self) else { return false }
+        if let expected = command.notificationRequest {
+            guard let current = shell.thread(threadId), !current.isSubagent,
+                  current.pendingRuntimeRequest == expected else { return false }
+        }
         guard command.sendsImmediately else { return true }
         if let active = command.targetRunId { return controls.activeRunId == active }
         guard let thread = shell.thread(threadId) else { return false }

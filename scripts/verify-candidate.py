@@ -11,6 +11,7 @@ import sys
 
 CAPTURES = {
     'iphone': {
+        'testCandidateNotifications': ['notification-request', 'notification-settings'],
         'testCandidateAttention': ['stages', 'attention'],
         'testCandidateSidebarActivity': ['sidebar-running', 'sidebar-read'],
         'testCandidateQueuedAttachments': ['picker', 'photos', 'draft-preview'],
@@ -25,6 +26,7 @@ CAPTURES = {
         'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
+        'testCandidateNotifications': ['notification-request', 'notification-settings'],
         'testCandidateAttention': ['attention', 'read'],
         'testCandidateSidebarActivity': ['sidebar-running', 'sidebar-read'],
         'testCandidateQueuedAttachments': ['before-queue', 'running', 'send-now'],
@@ -38,7 +40,8 @@ CAPTURES = {
 }
 
 PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandidateKeyboard'}
-FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments', 'testCandidateSidebarActivity'}
+FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments',
+                'testCandidateSidebarActivity', 'testCandidateNotifications'}
 
 
 def capture_methods(lane, focus):

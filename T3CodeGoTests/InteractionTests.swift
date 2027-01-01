@@ -1,9 +1,72 @@
+import AgentAppCore
 import Combine
 import Foundation
+import UserNotifications
 import XCTest
 @testable import T3ClientCore
 
 final class InteractionTests: XCTestCase {
+    @MainActor
+    func testNotificationChoicesRequireUnlockAndSubmitOnlyOnce() async throws {
+        let fixture = try await DeliveryFixture()
+        defer { fixture.cleanUp() }
+        let channel = try InteractionProbe()
+        let store = InteractionStore()
+        store.select(fixture.scope)
+        let listing = try JSONDecoder().decode(ThreadListing.self, from: Data(#"""
+        {"id":"t1","projectId":"p1","title":"Fixture","status":"waiting","updatedAt":"2026-01-01T00:00:00Z",
+         "pendingRuntimeRequest":{"id":"check","kind":"command"}}
+        """#.utf8))
+        let summary = try XCTUnwrap(listing.pendingRuntimeRequest)
+        try channel.event(#"""
+        {"type":"runtime-request.updated","threadId":"t1","payload":{"id":"check","kind":"command","nodeId":"c",
+          "status":"pending","responseCapability":{"type":"live","providerSessionId":"demo"}}}
+        """#)
+        let item = #"""
+        {"type":"turn-item.updated","threadId":"t1","payload":{"id":"step","type":"approval_request","threadId":"t1",
+          "requestKind":"command","nodeId":"c","requestId":"check","prompt":"original","options":[
+          {"decision":"accept","label":"Once"},{"decision":"acceptForSession","label":"Session","warning":"Review"},
+          {"decision":"acceptAlways","label":"Always"},{"decision":"decline","label":"No"}]}}
+        """#
+        try channel.event(item)
+        channel.publish(to: store, fixture: fixture)
+        let request = try XCTUnwrap(store.requests.first { $0.id == "check" })
+        let approval = try XCTUnwrap(NotificationApproval(scope: fixture.scope, summary: summary, request: request, canOperate: true))
+        XCTAssertEqual(approval.choices, ["once", "deny"])
+        let categories = NotificationActionManager.approvalCategories(openForApproval: true)
+        let identifier = NotificationActionManager.categoryId(for: approval.choices)
+        let category = try XCTUnwrap(categories.first { $0.identifier == identifier })
+        XCTAssertEqual(category.actions.map(\.identifier), [NotificationActionManager.actionAllowOnce, NotificationActionManager.actionDeny])
+        XCTAssertEqual(categories.count, 8)
+        for action in categories.flatMap(\.actions) {
+            XCTAssertTrue(action.options.contains([.authenticationRequired, .foreground]))
+        }
+        let context = ApprovalNotificationContext(serverId: fixture.connection.uuidString, profileName: "", sessionId: "t1",
+                                                  approvalId: request.id, executionGeneration: nil, choices: approval.choices,
+                                                  isCanonical: true, revision: approval.revision)
+        store.submitNotification(context, choice: "session", thread: listing)
+        try channel.event(item.replacingOccurrences(of: "original", with: "changed"))
+        channel.publish(to: store, fixture: fixture)
+        store.submitNotification(context, choice: "once", thread: listing)
+        try channel.event(item)
+        store.select(fixture.address(environment: "other"))
+        store.update(channel.timeline, in: fixture.address(environment: "other"), shell: fixture.shell, canOperate: true, channel: channel)
+        store.submitNotification(context, choice: "once", thread: listing)
+        store.select(fixture.scope)
+        channel.publish(to: store, fixture: fixture, writable: false)
+        store.submitNotification(context, choice: "once", thread: listing)
+        XCTAssertTrue(store.local.attempts.isEmpty)
+        channel.publish(to: store, fixture: fixture)
+        let submitted = expectation(description: "只交给原会话一次")
+        let subscription = store.$local.first { $0.attempts[.request("check")]?.phase == .submitted }.sink { _ in submitted.fulfill() }
+        defer { subscription.cancel() }
+        store.submitNotification(context, choice: "once", thread: listing)
+        store.submitNotification(context, choice: "once", thread: listing)
+        await fulfillment(of: [submitted], timeout: 3)
+        XCTAssertEqual(channel.sent.count, 1)
+        XCTAssertTrue(store.requests.contains(request))
+    }
+
     @MainActor
     func testQueueIsExplicitDurableAndNeverRetriesAsAnIdleSend() async throws {
         let fixture = try await DeliveryFixture()

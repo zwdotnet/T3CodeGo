@@ -17,7 +17,7 @@ struct T3CodeGoApp: App {
         HostIdentity.configure()
         AppLogger.shared.info("App", "启动 \(AppVersion.fullDisplayString)")
         CrashDiagnostics.shared.install(isDemoMode: false)
-        NotificationActionManager.shared.configure(isDemoMode: false)
+        WorkspaceNotifications.shared.configure()
     }
 
     var body: some Scene {

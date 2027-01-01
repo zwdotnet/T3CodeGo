@@ -1,7 +1,7 @@
 import Foundation
 
-public struct ApprovalPrompt: Decodable, Equatable, Sendable {
-    public struct Option: Decodable, Equatable, Identifiable, Sendable {
+public struct ApprovalPrompt: Codable, Equatable, Sendable {
+    public struct Option: Codable, Equatable, Identifiable, Sendable {
         public let decision: String
         public let label: String
         public let warning: String?
@@ -9,8 +9,8 @@ public struct ApprovalPrompt: Decodable, Equatable, Sendable {
         public var id: String { decision }
     }
 
-    public struct PushHooks: Decodable, Equatable, Sendable {
-        public struct Hook: Decodable, Equatable, Sendable {
+    public struct PushHooks: Codable, Equatable, Sendable {
+        public struct Hook: Codable, Equatable, Sendable {
             public let name: String
             public let command: String
         }

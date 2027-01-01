@@ -6,6 +6,7 @@ import T3ClientCore
 struct RootContainerView: View {
     let storageCheck: StorageCheck
     @ObservedObject var store: WorkspaceStore
+    @ObservedObject var notifications = WorkspaceNotifications.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -17,6 +18,7 @@ struct RootContainerView: View {
     @State private var removing: ConnectionProfile?
     @State private var preview: PreviewConversation?
     @State private var creationProject: ProjectID?
+    @State private var notificationUnavailable = false
     var appearance = AppearancePreferences()
     private var theme: AppTheme { appearance.theme }
 
@@ -79,6 +81,13 @@ struct RootContainerView: View {
             }
         }
         .alert(item: $removing) { profile in removalAlert(profile, store: store) }
+        .alert("无法核对通知对应的会话", isPresented: $notificationUnavailable) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请确认当前电脑和连接状态，再从会话中查看最新请求。")
+        }
+        .onAppear { openNotificationIfReady() }
+        .onChange(of: readyNotification) { _ in openNotificationIfReady() }
         .onChange(of: store.active?.id) { _ in
             pending = nil
             preview = nil
@@ -87,6 +96,26 @@ struct RootContainerView: View {
             if phase == .background { store.suspend() }
             if phase == .active { store.resume() }
         }
+    }
+
+    private var readyNotification: UUID? {
+        guard scenePhase == .active, store.restored, !store.suspended, !store.changingConnection,
+              store.livePhase == .synchronized || store.active == nil || store.offline || store.issue != nil else { return nil }
+        return notifications.destination?.id
+    }
+
+    private func openNotificationIfReady() {
+        guard readyNotification != nil, let destination = notifications.takeDestination() else { return }
+        pending = nil
+        removing = nil
+        preview = nil
+        finishDrag(open: false)
+        guard store.openNotification(destination) else {
+            panel = nil
+            notificationUnavailable = true
+            return
+        }
+        panel = destination.decision != nil || store.thread?.pendingRuntimeRequest != nil ? .requests : nil
     }
 
     private func compact(width: CGFloat) -> some View {
