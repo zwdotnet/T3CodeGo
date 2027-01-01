@@ -1,24 +1,27 @@
 import Foundation
 
-// 审阅沿用同一条 Effect RPC 连接。按请求类型解码，避免把辅助回包当成编排序号。
-protocol ReviewAnswer: Decodable, Sendable {}
+// 审阅和开发工具共用 Effect RPC 连接。辅助回包按请求类型解码，不参与编排序号。
+protocol AuxiliaryAnswer: Decodable, Sendable {}
+protocol ReviewAnswer: AuxiliaryAnswer {}
+protocol ReviewRequest: AuxiliaryRequest {}
 
-protocol ReviewRequest: RPCPayload {
-    associatedtype Answer: ReviewAnswer
-    static var permission: ReviewPermission { get }
+protocol AuxiliaryRequest: RPCPayload {
+    associatedtype Answer: AuxiliaryAnswer
+    static var permission: RPCPermission { get }
     static var rejection: T3Error { get }
 }
 
-extension ReviewRequest {
+extension AuxiliaryRequest {
+    static var returnsVoid: Bool { Answer.self == EmptyResult.self }
     static var rejection: T3Error { .commandRejected }
 
-    static func decodeAnswer(_ decoder: Decoder) throws -> any ReviewAnswer {
+    static func decodeAnswer(_ decoder: Decoder) throws -> any AuxiliaryAnswer {
         try Answer(from: decoder)
     }
 }
 
-enum ReviewPermission {
-    case read, files, git, binding
+enum RPCPermission {
+    case read, files, git, binding, terminal, preview
 
     var denied: T3Error {
         switch self {
@@ -26,6 +29,8 @@ enum ReviewPermission {
         case .files: return .fileReadDenied
         case .git: return .gitDenied
         case .binding: return .operateDenied
+        case .terminal: return .terminalOperateDenied
+        case .preview: return .previewDenied
         }
     }
 
@@ -33,6 +38,8 @@ enum ReviewPermission {
         switch self {
         case .read: break
         case .files: guard access.canReadFiles else { throw T3Error.fileReadDenied }
+        case .terminal: guard access.canOperateTerminal else { throw T3Error.terminalOperateDenied }
+        case .preview: guard access.canOperatePreview else { throw T3Error.previewDenied }
         case .git, .binding:
             guard access.canOperate else { throw T3Error.operateDenied }
             guard access.canWriteGit else { throw T3Error.gitDenied }
@@ -42,7 +49,7 @@ enum ReviewPermission {
 
 struct ReviewProjection: ReviewRequest {
     static let method = "orchestration.getThreadProjection"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     let threadId: ThreadID
     let fields = ["runs", "checkpoints"]
     let omitCheckpointFiles = true
@@ -64,7 +71,7 @@ struct ReviewProjection: ReviewRequest {
 struct TurnPatch: ReviewRequest {
     typealias Answer = CheckpointPatch
     static let method = "orchestration.getTurnDiff"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     static let rejection = T3Error.checkpointMissing
     let threadId: ThreadID
     let fromTurnCount: Int
@@ -75,7 +82,7 @@ struct TurnPatch: ReviewRequest {
 struct ThreadPatch: ReviewRequest {
     typealias Answer = CheckpointPatch
     static let method = "orchestration.getFullThreadDiff"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     static let rejection = T3Error.checkpointMissing
     let threadId: ThreadID
     let toTurnCount: Int
@@ -97,7 +104,7 @@ struct CheckpointPatch: ReviewAnswer {
 
 struct ReviewFolders: ReviewRequest {
     static let method = "workspace.listFolders"
-    static let permission = ReviewPermission.files
+    static let permission = RPCPermission.files
     let projectId: ProjectID
 
     struct Answer: ReviewAnswer {
@@ -112,7 +119,7 @@ struct ReviewFolders: ReviewRequest {
 
 struct ReviewTaskFolder: ReviewRequest {
     static let method = "workspace.taskFolder"
-    static let permission = ReviewPermission.files
+    static let permission = RPCPermission.files
     let worktreePath: String
 
     struct Answer: ReviewAnswer {
@@ -135,7 +142,7 @@ struct ReviewTaskFolder: ReviewRequest {
 struct ListReviewFiles: ReviewRequest {
     typealias Answer = ReviewDirectory
     static let method = "projects.listEntries"
-    static let permission = ReviewPermission.files
+    static let permission = RPCPermission.files
     static let rejection = T3Error.fileUnavailable
     let cwd: String
     let directoryPath: String?
@@ -144,7 +151,7 @@ struct ListReviewFiles: ReviewRequest {
 struct ReadReviewFile: ReviewRequest {
     typealias Answer = ReviewFile
     static let method = "projects.readFile"
-    static let permission = ReviewPermission.files
+    static let permission = RPCPermission.files
     static let rejection = T3Error.fileUnavailable
     let cwd: String
     let relativePath: String
@@ -153,14 +160,14 @@ struct ReadReviewFile: ReviewRequest {
 struct RefreshGit: ReviewRequest {
     typealias Answer = GitStatus
     static let method = "vcs.refreshStatus"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     let cwd: String
     let localOnly: Bool
 }
 
 struct ListGitRefs: ReviewRequest {
     static let method = "vcs.listRefs"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     let cwd: String
     let cursor: Int
     let limit = 100
@@ -185,7 +192,7 @@ struct ListGitRefs: ReviewRequest {
 
 struct WorkingPatch: ReviewRequest {
     static let method = "review.getDiffPreview"
-    static let permission = ReviewPermission.files
+    static let permission = RPCPermission.files
     let cwd: String
     let sourceKind = "working-tree"
     let ignoreWhitespace = false
@@ -219,7 +226,7 @@ struct WorkingPatch: ReviewRequest {
 
 struct CheckoutBranch: ReviewRequest {
     static let method = "vcs.switchRef"
-    static let permission = ReviewPermission.git
+    static let permission = RPCPermission.git
     let cwd: String
     let refName: String
     struct Answer: ReviewAnswer { let refName: String? }
@@ -227,7 +234,7 @@ struct CheckoutBranch: ReviewRequest {
 
 struct CreateWorktree: ReviewRequest {
     static let method = "vcs.createWorktree"
-    static let permission = ReviewPermission.git
+    static let permission = RPCPermission.git
     let cwd: String
     let refName: String
     let newRefName: String
@@ -251,14 +258,14 @@ struct CreateWorktree: ReviewRequest {
 
 struct WorktreeThreads: ReviewRequest {
     static let method = "orchestration.getWorktreeThreadIds"
-    static let permission = ReviewPermission.read
+    static let permission = RPCPermission.read
     let worktreePath: String
     struct Answer: ReviewAnswer { let threadIds: [ThreadID] }
 }
 
 struct BindWorkspace: ReviewRequest {
     static let method = MessageDispatch.method
-    static let permission = ReviewPermission.binding
+    static let permission = RPCPermission.binding
     let commandId = CommandID(UUID().uuidString)!
     let target: ReviewTarget
     let branch: String

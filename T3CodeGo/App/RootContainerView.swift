@@ -23,7 +23,7 @@ struct RootContainerView: View {
     private var theme: AppTheme { appearance.theme }
 
     private enum Panel: String, Identifiable {
-        case settings, add, pairAgain, requests, queue, details, create, review
+        case settings, add, pairAgain, requests, queue, details, create, review, terminal, webPreview
         var id: String { rawValue }
     }
 
@@ -68,6 +68,8 @@ struct RootContainerView: View {
             case .settings: SettingsView(store: store, check: storageCheck)
             case .details: ThreadInfoView(store: store)
             case .review: CodeReviewView(workspace: store, theme: theme)
+            case .terminal: TerminalView(workspace: store, theme: theme)
+            case .webPreview: WebPreviewView(workspace: store, theme: theme)
             case .requests, .queue:
                 InteractionPanel(store: store.interactions, showsQueue: choice == .queue, workspace: store)
             case .add, .pairAgain:
@@ -246,6 +248,10 @@ struct RootContainerView: View {
                         if store.thread != nil {
                             Button { panel = .review } label: { Label("代码审阅", systemImage: "chevron.left.forwardslash.chevron.right") }
                                 .accessibilityIdentifier("navigation.review")
+                            Button { panel = .terminal } label: { Label("终端", systemImage: "terminal") }
+                                .accessibilityIdentifier("navigation.terminal")
+                            Button { panel = .webPreview } label: { Label("网页预览", systemImage: "globe") }
+                                .accessibilityIdentifier("navigation.webPreview")
                             Button { panel = .details } label: { Label("会话信息", systemImage: "info.circle") }
                         }
                         if let project = store.project, project.archivedAt == nil, store.canCreateThread {

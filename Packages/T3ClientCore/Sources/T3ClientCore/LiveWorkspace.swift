@@ -26,6 +26,9 @@ public actor LiveWorkspace {
     private var opening: OpeningThread?
     private var selectionID: UUID?
     private var routes = RPCSubscriptions()
+    private var terminalWatch: TerminalWatch?
+    private var previewWatch: PreviewWatch?
+    private var openingPreview = false
     private var socket: (any RPCSocket)?
     private var access: SessionAccess?
     private var phase: LiveUpdate.Phase = .connecting
@@ -140,6 +143,8 @@ public actor LiveWorkspace {
         historyIssue = nil
         phase = .connecting
         queuePublication()
+        previewWatch?.stop(.threadMismatch)
+        if let watch = terminalWatch { await stopWatching(watch.id, error: .threadMismatch) }
         if let cancel { try await channel.send(cancel) }
         guard connection == epoch, self.selectionID == selectionID else { return }
         try await channel.send(subscribe)
@@ -173,6 +178,11 @@ public actor LiveWorkspace {
         let heartbeat = Task { await self.watch(connection, channel: channel) }
         defer {
             heartbeat.cancel()
+            previewWatch?.stop(terminalError ?? .network)
+            previewWatch = nil
+            terminalWatch?.render?.cancel()
+            terminalWatch?.sink.finish(throwing: terminalError ?? T3Error.network)
+            terminalWatch = nil
             channel.close()
             for id in Array(awaitingReceipt.keys) { finish(id, with: .failure(.network)) }
             epoch = UUID()
@@ -211,7 +221,7 @@ public actor LiveWorkspace {
             deadline.cancel()
             socket.close()
         }
-        for stream in [RPCStream.thread, .shell] {
+        for stream in [RPCStream.previewEvents, .terminalOutput, .terminalList, .thread, .shell] {
             guard connection == epoch else { return }
             if let data = try? routes.cancel(stream) { try? await socket.send(data) }
         }
@@ -242,13 +252,37 @@ public actor LiveWorkspace {
             try await channel.send(JSONEncoder().encode(RPCControl("Pong")))
             return
         case .pong: awaitingPong = false; return
+        case .previews(let id, let events):
+            do { try previewWatch?.receive(events, profile: session.profile) }
+            catch { previewWatch?.stop(error as? T3Error ?? .previewGone) }
+            try await channel.send(JSONEncoder().encode(RPCControl("Ack", id)))
+            return
+        case .exit(.previewEvents, let error):
+            previewWatch?.stop(error ?? .previewGone)
+            return
+        case .terminals(let id, let values):
+            try await consumeTerminals(id, metadata: values, channel: channel)
+            return
+        case .output(let id, let values):
+            try await consumeTerminals(id, output: values, channel: channel)
+            return
+        case .exit(let stream, let error) where stream == .terminalList || stream == .terminalOutput:
+            let failure = error ?? T3Error.terminalChanged
+            limitTools(failure)
+            if let watch = terminalWatch {
+                if stream == .terminalList { await stopWatching(watch.id, error: failure) }
+                else { await endOutput(watch, error: failure) }
+            }
+            return
         case .reply(let id, let reply):
             finish(id, with: .success(reply))
             return
         case .receipt(let id, let response):
             if case .failure(let error) = response {
-                if error == .operateDenied, let access {
-                    observe(SessionAccess(canOperate: false, kind: access.kind, canReadFiles: access.canReadFiles))
+                limitTools(error)
+                if error == .operateDenied, var limited = access {
+                    limited.canOperate = false
+                    observe(limited)
                 } else if error == .fileReadDenied, var limited = access {
                     limited.canReadFiles = false
                     observe(limited)
@@ -384,6 +418,10 @@ extension LiveWorkspace: ReviewTransport {
     }
 
     func reviewRPC<R: ReviewRequest>(_ request: R, target: ReviewTarget, epoch: UUID) async throws -> R.Answer {
+        try await auxiliary(request, target: target, epoch: epoch)
+    }
+
+    private func auxiliary<R: AuxiliaryRequest>(_ request: R, target: ReviewTarget, epoch: UUID) async throws -> R.Answer {
         _ = try selected(target.scope, target.windowID, epoch)
         let binding = request as? BindWorkspace
         try target.validate(shell, writing: R.permission == .git || binding != nil)
@@ -391,7 +429,7 @@ extension LiveWorkspace: ReviewTransport {
         let result = try await transmit(request, id: id, connection: epoch)
         _ = try selected(target.scope, target.windowID, epoch)
         if binding == nil { try target.validate(shell, writing: false) }
-        guard let access, case .review(let value) = result, let answer = value as? R.Answer else {
+        guard let access, case .auxiliary(let value) = result, let answer = value as? R.Answer else {
             throw T3Error.invalidResponse
         }
         try R.permission.check(access)
@@ -406,7 +444,7 @@ extension LiveWorkspace: ReviewTransport {
         queuePublication()
         if writing {
             guard let access else { throw T3Error.network }
-            try ReviewPermission.git.check(access)
+            try RPCPermission.git.check(access)
         }
         return result
     }
@@ -561,12 +599,15 @@ extension LiveWorkspace {
         // 同一条连接只可降权。重新签票并完成订阅后才重新启用写入口。
         guard var limited = access else { return }
         if limited.canOperate {
-            limited = SessionAccess(canOperate: current.canOperate, kind: limited.kind,
-                                    canReadFiles: limited.canReadFiles,
-                                    canWriteGit: current.canOperate && current.canWriteGit && limited.canWriteGit,
-                                    uploads: current.uploads)
+            limited.canOperate = current.canOperate
+            limited.canWriteGit = current.canOperate && current.canWriteGit && limited.canWriteGit
+            limited.uploads = current.canOperate ? current.uploads : UploadLimits()
         }
         limited.canReadFiles = limited.canReadFiles && current.canReadFiles
+        limited.canReadTerminal = limited.canReadTerminal && current.canReadTerminal
+        limited.canOperateTerminal = limited.canOperateTerminal && current.canOperateTerminal && limited.canReadTerminal
+        limited.canOperatePreview = limited.canOperatePreview && current.canOperatePreview
+        limited.serverBrowser = limited.serverBrowser && current.serverBrowser
         if limited != access {
             access = limited
             queuePublication()
@@ -589,7 +630,7 @@ extension LiveWorkspace {
         try Task.checkCancellation()
         let readOnly = Command.method == ReadModelCatalog.method || Command.method == ReadAttachment.method
         guard let access else { throw T3Error.network }
-        if let request = Command.self as? any ReviewRequest.Type {
+        if let request = Command.self as? any AuxiliaryRequest.Type {
             try request.permission.check(access)
         } else if !readOnly && !access.canOperate { throw T3Error.operateDenied }
         guard let socket, connection == epoch, phase == .synchronized, terminalError == nil else { throw T3Error.network }
@@ -625,6 +666,279 @@ extension LiveWorkspace {
         waiter.deadline.cancel()
         waiter.sender.cancel()
         waiter.completion.resume(with: result.mapError { $0 as Error })
+    }
+}
+
+extension LiveWorkspace {
+    private func limitTools(_ error: T3Error) {
+        guard var limited = access else { return }
+        switch error {
+        case .terminalReadDenied: limited.canReadTerminal = false
+        case .terminalOperateDenied: limited.canOperateTerminal = false
+        case .previewDenied: limited.canOperatePreview = false
+        default: return
+        }
+        observe(limited)
+    }
+
+    @discardableResult
+    public func verifyTools(_ target: ReviewTarget) async throws -> SessionAccess {
+        let connection = epoch
+        _ = try selected(target.scope, target.windowID, connection)
+        do {
+            let current = try await session.currentAccess()
+            _ = try selected(target.scope, target.windowID, connection)
+            try target.validate(shell, writing: false)
+            observe(current)
+            guard let access else { throw T3Error.sessionExpired }
+            return access
+        } catch {
+            revokeIfNeeded(error, connection)
+            throw error
+        }
+    }
+
+    public func terminals(_ target: ReviewTarget, preferred: String?) async throws -> AsyncThrowingStream<TerminalScreen, Error> {
+        guard try await verifyTools(target).canReadTerminal else { throw T3Error.terminalReadDenied }
+        let connection = epoch
+        if let old = terminalWatch { await stopWatching(old.id, error: .threadMismatch) }
+        _ = try selected(target.scope, target.windowID, connection)
+        guard let socket, terminalWatch == nil, access?.canReadTerminal == true else { throw T3Error.network }
+        let (stream, sink) = TerminalWatch.Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let watch = TerminalWatch(target: target, preferred: preferred, sink: sink)
+        terminalWatch = watch
+        sink.onTermination = { [weak self, id = watch.id] _ in Task { await self?.stopWatching(id) } }
+        do {
+            try await socket.send(routes.start(.terminalList, TerminalList()))
+            try Task.checkCancellation()
+            return stream
+        } catch {
+            await stopWatching(watch.id)
+            throw error
+        }
+    }
+
+    public func endTerminal(_ subscription: UUID) async {
+        await stopWatching(subscription)
+    }
+
+    private func stopWatching(_ id: UUID, error: T3Error? = nil) async {
+        guard let watch = terminalWatch, watch.id == id else { return }
+        terminalWatch = nil
+        watch.render?.cancel()
+        watch.sink.finish(throwing: error)
+        let output = try? routes.cancel(.terminalOutput)
+        let metadata = try? routes.cancel(.terminalList)
+        guard let socket else { return }
+        for frame in [output, metadata].compactMap({ $0 }) { try? await socket.send(frame) }
+    }
+
+    private func endOutput(_ watch: TerminalWatch, error: T3Error) async {
+        guard terminalWatch === watch else { return }
+        watch.select(nil, interacting: false)
+        watch.issue = error
+        watch.publish()
+        if let cancel = try? routes.cancel(.terminalOutput) { try? await socket?.send(cancel) }
+    }
+
+    private func activeWatch(_ id: UUID, operating: Bool) throws -> TerminalWatch {
+        guard let watch = terminalWatch, watch.id == id else { throw T3Error.terminalChanged }
+        _ = try selected(watch.target.scope, watch.target.windowID, epoch)
+        try watch.target.validate(shell, writing: false)
+        guard let access, access.canReadTerminal else { throw T3Error.terminalReadDenied }
+        if operating { try RPCPermission.terminal.check(access) }
+        return watch
+    }
+
+    private func consumeTerminals(_ id: String, metadata: [TerminalMetadata]? = nil,
+                                  output: [TerminalEvent]? = nil, channel: any RPCSocket) async throws {
+        guard let watch = terminalWatch else { return }
+        do {
+            _ = try activeWatch(watch.id, operating: output != nil && watch.interactive)
+            if let metadata {
+                let initial = metadata.contains { $0.type == "snapshot" }
+                for event in metadata { try event.apply(to: &watch.items, thread: watch.target.scope.threadId) }
+                if let selected = watch.selected {
+                    let item = watch.items.first { $0.id == selected }
+                    if item == nil || (watch.process != nil && item?.pid != watch.pid) {
+                        await endOutput(watch, error: .terminalChanged)
+                    }
+                } else if initial, let item = watch.items.first(where: { $0.id == watch.preferred }) ??
+                            watch.items.first(where: { $0.status == .running }) ?? watch.items.first {
+                    try await subscribeOutput(watch, item: item, grid: nil)
+                }
+            }
+            if let output { for event in output { try watch.apply(event) } }
+            if watch.render == nil, terminalWatch === watch {
+                watch.render = Task { [weak watch] in
+                    do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                    watch?.publish()
+                }
+            }
+            try await channel.send(JSONEncoder().encode(RPCControl("Ack", id)))
+        } catch {
+            let failure = error as? T3Error ?? .network
+            if output != nil { await endOutput(watch, error: failure) }
+            else { await stopWatching(watch.id, error: failure) }
+        }
+    }
+
+    private func subscribeOutput(_ watch: TerminalWatch, item: TerminalItem, grid: TerminalGrid?) async throws {
+        guard let socket, terminalWatch === watch, item.threadId == watch.target.scope.threadId else { throw T3Error.terminalChanged }
+        let cancel = try routes.cancel(.terminalOutput)
+        watch.select(item.id, interacting: grid != nil)
+        watch.publish()
+        if let cancel { try await socket.send(cancel) }
+        guard terminalWatch === watch, watch.selected == item.id, watch.interactive == (grid != nil),
+              routes[.terminalOutput] == nil else { return }
+        _ = try activeWatch(watch.id, operating: grid != nil)
+        if let grid {
+            let request = AttachTerminal(threadId: item.threadId, terminalId: item.id, cols: grid.cols, rows: grid.rows)
+            try await socket.send(routes.start(.terminalOutput, request))
+        } else {
+            let request = ObserveTerminal(threadId: item.threadId, terminalId: item.id)
+            try await socket.send(routes.start(.terminalOutput, request))
+        }
+    }
+
+    public func selectTerminal(_ id: String, subscription: UUID, grid: TerminalGrid?) async throws {
+        let watch = try activeWatch(subscription, operating: grid != nil)
+        guard let before = watch.items.first(where: { $0.id == id }) else { throw T3Error.terminalChanged }
+        if grid != nil { try await verifyTools(watch.target) }
+        _ = try activeWatch(subscription, operating: grid != nil)
+        guard let item = watch.items.first(where: { $0.id == id }),
+              grid == nil || (item.status == .running && item.pid == before.pid && item.cwd == before.cwd) else {
+            throw T3Error.terminalChanged
+        }
+        try await subscribeOutput(watch, item: item, grid: grid)
+    }
+
+    public func createTerminal(subscription: UUID, grid: TerminalGrid) async throws {
+        let watch = try activeWatch(subscription, operating: true)
+        guard !watch.creating else { throw T3Error.interactionPending }
+        watch.creating = true
+        defer { watch.creating = false }
+        let target = watch.target
+        let connection = epoch
+        let fresh = try await checkedShell(connection)
+        try target.validate(fresh, writing: false)
+        _ = try activeWatch(subscription, operating: true)
+        let request = OpenTerminal(threadId: target.scope.threadId, terminalId: "term-" + UUID().uuidString,
+                                   cwd: target.cwd, worktreePath: target.worktreePath, cols: grid.cols, rows: grid.rows)
+        let opened: TerminalSnapshot
+        do { opened = try await auxiliary(request, target: target, epoch: connection) }
+        catch T3Error.network { throw T3Error.terminalUnconfirmed }
+        _ = try activeWatch(subscription, operating: true)
+        guard opened.threadId == request.threadId, opened.terminalId == request.terminalId,
+              ReviewLocation.same(opened.cwd, target.cwd), ReviewLocation.same(opened.worktreePath, target.worktreePath)
+        else { throw T3Error.terminalUnconfirmed }
+        let item = TerminalItem(threadId: request.threadId, terminalId: request.terminalId, label: "新终端", cwd: target.cwd,
+                                status: opened.status, pid: opened.pid, worktreePath: target.worktreePath)
+        if !watch.items.contains(where: { $0.id == item.id }) { watch.items.append(item) }
+        try await subscribeOutput(watch, item: item, grid: opened.status == .running ? grid : nil)
+    }
+
+    public func writeTerminal(_ input: String, subscription: UUID, process: UUID) async throws {
+        let watch = try activeWatch(subscription, operating: true)
+        guard !watch.writing else { throw T3Error.interactionPending }
+        guard watch.process == process, let id = watch.selected, let pid = watch.pid else { throw T3Error.terminalChanged }
+        let request = try WriteTerminal(thread: watch.target.scope.threadId, id: id, pid: pid, input: input)
+        watch.writing = true
+        defer { watch.writing = false }
+        do { _ = try await auxiliary(request, target: watch.target, epoch: epoch) }
+        catch T3Error.network { throw T3Error.terminalUnconfirmed }
+        guard terminalWatch === watch, watch.process == process else { throw T3Error.terminalUnconfirmed }
+    }
+
+    public func resizeTerminal(_ grid: TerminalGrid, subscription: UUID, process: UUID) async throws {
+        let watch = try activeWatch(subscription, operating: true)
+        guard watch.process == process, let id = watch.selected else { throw T3Error.terminalChanged }
+        let request = ResizeTerminal(threadId: watch.target.scope.threadId, terminalId: id, cols: grid.cols, rows: grid.rows)
+        _ = try await auxiliary(request, target: watch.target, epoch: epoch)
+    }
+}
+
+extension LiveWorkspace {
+    public func previewTabs(_ target: ReviewTarget) async throws -> [PreviewTab] {
+        guard try await verifyTools(target).serverBrowser else { throw T3Error.previewUnavailable }
+        let result = try await auxiliary(PreviewList(threadId: target.scope.threadId), target: target, epoch: epoch)
+        return result.sessions.compactMap { try? $0.tab(for: target, profile: session.profile) }
+    }
+
+    public func openPreview(_ target: ReviewTarget, site: PreviewSite) async throws -> PreviewTab {
+        guard !openingPreview else { throw T3Error.interactionPending }
+        openingPreview = true
+        defer { openingPreview = false }
+        let current = try await verifyTools(target)
+        guard current.serverBrowser else { throw T3Error.previewUnavailable }
+        try RPCPermission.preview.check(current)
+        guard site.server, site.url.host == "localhost", PreviewSite.port(site.url) != PreviewSite.port(session.profile.baseURL)
+        else { throw T3Error.previewOrigin }
+        let request = PreviewOpen(threadId: target.scope.threadId, url: site.url)
+        let result = try await auxiliary(request, target: target, epoch: epoch)
+        guard result.profileId == request.profileId else { throw T3Error.previewUnavailable }
+        let tab = try result.tab(for: target, profile: session.profile)
+        guard tab.origin == site.origin else { throw T3Error.previewOrigin }
+        return tab
+    }
+
+    #if canImport(Darwin)
+    public func watchPreview(_ tab: PreviewTab, receive: @escaping @MainActor @Sendable (Data) -> Bool) async throws {
+        try await streamPreview(tab, connect: { NativeSocket(url: $0.url) }, receive: receive)
+    }
+    #endif
+
+    // 先订阅再取列表，在首帧前合并这段时间内电脑端的导航，防止标签已关闭或已跨源。
+    func streamPreview(_ tab: PreviewTab, connect: @Sendable (PreviewUpgrade) throws -> any PreviewSocket,
+                       receive: @escaping @MainActor @Sendable (Data) -> Bool) async throws {
+        let target = tab.target
+        let connection = epoch
+        _ = try selected(target.scope, target.windowID, connection)
+        guard let socket, access?.serverBrowser == true else { throw T3Error.previewUnavailable }
+        if let old = previewWatch { await stopPreview(old) }
+        _ = try selected(target.scope, target.windowID, connection)
+        guard previewWatch == nil else { throw T3Error.previewGone }
+        let watch = PreviewWatch(tab)
+        previewWatch = watch
+        do {
+            try await socket.send(routes.start(.previewEvents, SubscribePreviews()))
+            let result = try await auxiliary(PreviewList(threadId: target.scope.threadId), target: target, epoch: connection)
+            guard let snapshot = result.sessions.first(where: { $0.tabId == tab.id && $0.threadId == target.scope.threadId })
+            else { throw T3Error.previewGone }
+            let latest = try snapshot.tab(for: target, profile: session.profile)
+            guard latest.origin == tab.origin else { throw T3Error.previewOrigin }
+            guard !latest.failed else { throw T3Error.previewLoad }
+            watch.navigation = PreviewNavigation(tab: tab, epoch: result.serverEpoch, revision: result.revision)
+            try watch.receive(watch.pending, profile: session.profile)
+            watch.pending.removeAll()
+            if let failure = watch.failure { throw failure }
+            let (upgrade, current) = try await session.previewUpgrade(tab)
+            _ = try selected(target.scope, target.windowID, connection)
+            observe(current)
+            if let failure = watch.failure { throw failure }
+            let media = try connect(upgrade)
+            watch.channel = media
+            try await withTaskCancellationHandler {
+                while true {
+                    let image = try await media.nextImage()
+                    _ = try selected(target.scope, target.windowID, connection)
+                    try target.validate(shell, writing: false)
+                    if let failure = watch.failure { throw failure }
+                    guard await receive(image) else { throw T3Error.previewLoad }
+                }
+            } onCancel: { media.close() }
+        } catch {
+            let problem = watch.failure ?? (error as? T3Error) ?? .network
+            await stopPreview(watch)
+            throw problem
+        }
+    }
+
+    private func stopPreview(_ watch: PreviewWatch) async {
+        guard previewWatch === watch else { return }
+        previewWatch = nil
+        watch.stop(.previewGone)
+        if let cancel = try? routes.cancel(.previewEvents) { try? await socket?.send(cancel) }
     }
 }
 

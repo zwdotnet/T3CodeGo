@@ -320,6 +320,56 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateDeveloperTools() {
+        executionTimeAllowance = 420
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "tools"
+        app.launch()
+        let more = app.buttons["navigation.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 150))
+        func tap(_ button: XCUIElement) {
+            waitForTap(button)
+            button.tap()
+        }
+        func open(_ name: String, label: String) {
+            XCTAssertTrue(more.waitForExistence(timeout: 25))
+            let frame = more.frame
+            XCTAssertFalse(frame.isEmpty)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+            tap(app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", name, label)).firstMatch)
+        }
+        open("navigation.terminal", label: "终端")
+        waitForTap(app.buttons["terminal.mode"])
+        XCTAssertTrue(textView(in: app, containing: "中文资源路径").waitForExistence(timeout: 25))
+        XCTAssertFalse(app.textFields["terminal.input"].exists)
+        capture(device + "-terminal-read")
+        tap(app.buttons["terminal.mode"])
+        waitForTap(app.textFields["terminal.input"])
+        capture(device + "-terminal-interact")
+        let done = app.buttons["terminal.done"]
+        tap(done)
+        waitForRemoval(done)
+        open("navigation.webPreview", label: "网页预览")
+        waitForTap(app.buttons["preview.tab.0"])
+        capture(device + "-preview-tabs")
+        tap(app.segmentedControls.buttons["手机直连"].firstMatch)
+        tap(app.buttons["preview.open"])
+        let link = app.webViews.links["测试跨源跳转"].firstMatch
+        waitForTap(link)
+        capture(device + "-preview-web")
+        tap(link)
+        XCTAssertTrue(app.descendants(matching: .any)["preview.issue"].firstMatch.waitForExistence(timeout: 25))
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+        capture(device + "-preview-blocked")
+        tap(app.buttons["preview.done"])
+        XCTAssertTrue(more.waitForExistence(timeout: 30))
+    }
+
+    @MainActor
     func testCandidateCodeReview() {
         executionTimeAllowance = 480
         let pad = UIDevice.current.userInterfaceIdiom == .pad

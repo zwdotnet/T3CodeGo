@@ -142,13 +142,18 @@ struct SettingsView: View {
             if let active = store.active {
                 Section(header: Text(active.label)) {
                     Text(active.serverVersion)
-                    Text(store.access.map { $0.canOperate ? "可操作" : "只读" } ?? "等待连接")
+                    Text(store.access.map { $0.canOperate ? "会话 · 可操作" : "会话 · 只读" } ?? "等待连接")
                     if let access = store.access {
                         Label(access.canReadFiles ? "可读取电脑文件和图片" : "需重新配对才能读取电脑文件和图片",
                               systemImage: access.canReadFiles ? "doc" : "lock")
                             .font(.footnote).foregroundColor(.secondary)
                         Label(access.canWriteGit ? "可切换分支和管理工作树" : "Git 只读 · 写入需配对时选“操作与 Git”",
                               systemImage: access.canWriteGit ? "arrow.triangle.branch" : "lock")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Label(access.canOperateTerminal ? "终端 · 可交互" : (access.canReadTerminal ? "终端 · 只读" : "终端 · 未授权"),
+                              systemImage: "terminal")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Label(access.canOperatePreview ? "网页预览 · 可新建" : "网页预览 · 只读电脑标签", systemImage: "globe")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     Button("重新配对") { panel = .replace }

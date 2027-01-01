@@ -42,7 +42,7 @@ final class DirectTransport: NSObject, URLSessionTaskDelegate, HTTPTransport {
 
 enum Endpoint: Equatable {
     case environment, session, exchange, shell, bounded(ThreadID), detail(ThreadID)
-    case ticket, socket, history(ThreadID, String)
+    case ticket, socket, mediaTicket, previewStream, history(ThreadID, String)
 
     func url(on base: URL) throws -> URL {
         guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false),
@@ -56,6 +56,8 @@ enum Endpoint: Equatable {
         case .exchange: path = "/oauth/token"
         case .shell: path = "/api/orchestration/shell"
         case .ticket: path = "/api/auth/websocket-ticket/rpc"
+        case .mediaTicket: path = "/api/auth/websocket-ticket/media"
+        case .previewStream: path = "/api/preview-stream/ws"
         case .socket: path = "/ws"
         case .bounded(let id), .history(let id, _), .detail(let id):
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
@@ -97,7 +99,7 @@ struct EnvironmentHTTP: Sendable {
     func request<T: Decodable>(_ endpoint: Endpoint, on base: URL, using grant: SessionGrant? = nil) async throws -> T {
         let url = try endpoint.url(on: base)
         var request = URLRequest(url: url)
-        let method = endpoint == .ticket ? "POST" : "GET"
+        let method = endpoint == .ticket || endpoint == .mediaTicket ? "POST" : "GET"
         request.httpMethod = method
         if let grant {
             guard grant.profile.baseURL == base else { throw T3Error.environmentChanged }
@@ -111,9 +113,9 @@ struct EnvironmentHTTP: Sendable {
         case .shell, .bounded, .detail, .history:
             guard grant != nil else { throw T3Error.sessionExpired }
             request.setValue(String(OrchestrationV2.version), forHTTPHeaderField: OrchestrationV2.versionHeader)
-        case .ticket:
+        case .ticket, .mediaTicket:
             guard grant != nil else { throw T3Error.sessionExpired }
-        case .exchange, .socket: throw T3Error.invalidLink
+        case .exchange, .socket, .previewStream: throw T3Error.invalidLink
         case .environment, .session: break
         }
         return try await execute(request)

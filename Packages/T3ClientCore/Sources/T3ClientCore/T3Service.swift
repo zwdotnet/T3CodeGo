@@ -44,16 +44,18 @@ public struct T3Service: Sendable {
                               separateFileAccess: anonymous.separateFileAccess, link: link)
     }
 
-    public func authorize(_ preview: PairingPreview, access: PairingAccess) async throws -> AuthorizedConnection {
+    public func authorize(_ preview: PairingPreview, access: PairingAccess,
+                          tools: DeveloperAccess = DeveloperAccess()) async throws -> AuthorizedConnection {
         // 确认页停留期间，地址可能已转给另一个环境。只向刚刚核对的主机提交。
         let current = try await inspect(preview.link)
         guard current.environmentId == preview.environmentId else { throw T3Error.environmentChanged }
         guard current.kind == preview.kind else { throw T3Error.unsupportedAuth }
         let profile = ConnectionProfile(id: UUID(), baseURL: current.baseURL, environmentId: current.environmentId,
-                                        label: current.label, serverVersion: current.serverVersion, requestedAccess: access)
+                                        label: current.label, serverVersion: current.serverVersion, requestedAccess: access,
+                                        developerAccess: tools == DeveloperAccess() ? nil : tools)
         try Task.checkCancellation()
         let key = current.kind == .dpop ? http.proofs.makeKey() : nil
-        let scopes = access.scopes(separateFileAccess: current.separateFileAccess)
+        let scopes = access.scopes(separateFileAccess: current.separateFileAccess) + tools.scopes
         let response = try await http.exchange(on: current.baseURL, subject: preview.link.consume(), key: key, scopes: scopes)
         var grant = try SessionGrant(profile: profile, response: response, key: key, now: now())
         let state: SessionState

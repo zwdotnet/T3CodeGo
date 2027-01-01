@@ -23,7 +23,7 @@ final class CodeReviewTests: XCTestCase {
         let id = try XCTUnwrap(CommandID("files"))
         _ = try routes.start(.command(id), ListReviewFiles(cwd: "/repo", directoryPath: nil))
         let success = Data(#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"entries":[],"truncated":true}}}"#.utf8)
-        guard case .reply(_, .review(let answer)) = try routes.decode(success) else { return XCTFail() }
+        guard case .reply(_, .auxiliary(let answer)) = try routes.decode(success) else { return XCTFail() }
         XCTAssertEqual((answer as? ReviewDirectory)?.truncated, true)
         routes.retire(id)
         guard case .retired = try routes.decode(success) else { return XCTFail() }

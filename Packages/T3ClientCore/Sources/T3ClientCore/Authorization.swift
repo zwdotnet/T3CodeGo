@@ -12,6 +12,25 @@ public enum PairingAccess: String, Codable, Sendable {
     }
 }
 
+public struct DeveloperAccess: Codable, Equatable, Sendable {
+    public enum Terminal: String, Codable, Sendable { case disabled, read, interact }
+    public var terminal: Terminal
+    public var preview: Bool
+
+    public init(terminal: Terminal = .disabled, preview: Bool = false) {
+        self.terminal = terminal
+        self.preview = preview
+    }
+
+    var scopes: [String] {
+        var result: [String] = []
+        if terminal != .disabled { result.append("terminal:read") }
+        if terminal == .interact { result.append("terminal:operate") }
+        if preview { result.append("preview:operate") }
+        return result
+    }
+}
+
 public enum TokenKind: String, Codable, Sendable {
     case bearer = "Bearer"
     case dpop = "DPoP"
@@ -27,6 +46,7 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
     public let label: String
     public let serverVersion: String
     public let requestedAccess: PairingAccess
+    public internal(set) var developerAccess: DeveloperAccess?
 }
 
 public struct PairingPreview: Sendable {
@@ -40,11 +60,15 @@ public struct PairingPreview: Sendable {
 }
 
 public struct SessionAccess: Equatable, Sendable {
-    public let canOperate: Bool
+    public internal(set) var canOperate: Bool
     public let kind: TokenKind
     public internal(set) var canReadFiles = false
     public internal(set) var canWriteGit = false
     public internal(set) var uploads = UploadLimits()
+    public internal(set) var canReadTerminal = false
+    public internal(set) var canOperateTerminal = false
+    public internal(set) var canOperatePreview = false
+    public internal(set) var serverBrowser = false
 }
 
 /// 宿主提供按连接隔离的 Keychain 实现。写入失败时原条目必须仍然可读。
@@ -61,6 +85,7 @@ struct EnvironmentDescriptor: Decodable {
         let attachmentUploads: Bool?
         let fileAttachments: Files?
         let questionAttachments: Bool?
+        let serverBrowser: Bool?
     }
     let environmentId: String
     let serverVersion: String
@@ -120,7 +145,12 @@ struct SessionState: Decodable {
         let canOperate = grant.profile.requestedAccess != .readOnly && permissions.contains("orchestration:operate")
         let canReadFiles = permissions.contains("filesystem:read") || !separateFileAccess
         let git = canOperate && grant.profile.requestedAccess == .sourceControl && permissions.contains("source-control:write")
-        return SessionAccess(canOperate: canOperate, kind: grant.kind, canReadFiles: canReadFiles, canWriteGit: git)
+        let tools = grant.profile.developerAccess ?? DeveloperAccess()
+        var access = SessionAccess(canOperate: canOperate, kind: grant.kind, canReadFiles: canReadFiles, canWriteGit: git)
+        access.canReadTerminal = tools.terminal != .disabled && permissions.contains("terminal:read")
+        access.canOperateTerminal = access.canReadTerminal && tools.terminal == .interact && permissions.contains("terminal:operate")
+        access.canOperatePreview = tools.preview && permissions.contains("preview:operate")
+        return access
     }
 }
 

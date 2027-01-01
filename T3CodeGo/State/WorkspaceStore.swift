@@ -86,6 +86,16 @@ final class WorkspaceStore: ObservableObject {
         return ReviewTarget(profile: active, windowID: window.windowID, project: project, thread: thread)
     }
 
+    func toolConnection(_ target: ReviewTarget) throws -> LiveWorkspace {
+        guard reviewTarget == target, let live else { throw T3Error.threadMismatch }
+        return live
+    }
+
+    func endTerminal(_ subscription: UUID, target: ReviewTarget) async {
+        guard reviewTarget == target else { return }
+        await live?.endTerminal(subscription)
+    }
+
     func openReview(_ target: ReviewTarget) async throws -> ReviewSession {
         guard reviewTarget == target, let live else { throw T3Error.reviewChanged }
         #if DEBUG && targetEnvironment(simulator)
@@ -839,7 +849,7 @@ extension WorkspaceStore {
         #if DEBUG && targetEnvironment(simulator)
         if session == nil, samples[scope.threadId] != nil,
            SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media ||
-           SimulatorCapture.requested == .attention || SimulatorCapture.requested == .review {
+           SimulatorCapture.requested == .attention || SimulatorCapture.requested == .review || SimulatorCapture.requested == .tools {
             bytes = try SimulatorCapture.image(source)
         } else {
             bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)

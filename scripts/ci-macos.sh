@@ -70,6 +70,9 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == testCandidateDeveloperTools ]]; then
+            package_test+=(--filter DeveloperToolsTests)
+            expected=8
         elif [[ "$focus" == testCandidateCodeReview ]]; then
             package_test+=(--filter CodeReviewTests)
             expected=7

@@ -12,6 +12,7 @@ struct PairingView: View {
     @State private var link: PairingLink?
     @State private var preview: PairingPreview?
     @State private var access = PairingAccess.readOnly
+    @State private var tools = DeveloperAccess()
     @State private var showingScanner = false
     @State private var testing = false
     @State private var authorizing = false
@@ -63,7 +64,7 @@ struct PairingView: View {
                         Text("T3 Code \(preview.serverVersion) · 协议 v2")
                         Text("环境 ID · \(preview.environmentId)").font(.caption).foregroundColor(.secondary)
                         Label(preview.kind == .dpop ? "设备绑定 · 自动续期" : "Bearer 会话", systemImage: "lock.shield")
-                        Picker("申请权限", selection: $access) {
+                        Picker("会话权限", selection: $access) {
                             Text("只读").tag(PairingAccess.readOnly)
                             Text("读取和操作").tag(PairingAccess.interactive)
                             Text("操作与 Git").tag(PairingAccess.sourceControl)
@@ -72,6 +73,17 @@ struct PairingView: View {
                         .accessibilityIdentifier("pair.access")
                         Text("均申请读取会话和电脑文件。发送消息需要操作权限。选择“操作与 Git”还会申请源代码管理写权限，可切换分支和创建工作树。")
                             .font(.footnote).foregroundColor(.secondary)
+                    }
+                    .disabled(authorizing)
+                    Section(header: Text("开发工具"), footer: Text("终端交互可在电脑上执行命令。网页操作可在电脑上打开新的预览。实际可用权限由电脑授权决定。")) {
+                        Label("终端", systemImage: "terminal")
+                        Picker("终端", selection: $tools.terminal) {
+                            Text("关闭").tag(DeveloperAccess.Terminal.disabled)
+                            Text("只读").tag(DeveloperAccess.Terminal.read)
+                            Text("交互").tag(DeveloperAccess.Terminal.interact)
+                        }
+                        .pickerStyle(.segmented).accessibilityIdentifier("pair.terminal")
+                        Toggle("允许网页操作", isOn: $tools.preview).accessibilityIdentifier("pair.preview")
                     }
                     .disabled(authorizing)
                     Section {
@@ -96,7 +108,10 @@ struct PairingView: View {
             }
             .navigationTitle(replacing == nil ? "添加电脑" : "重新配对")
             .onAppear {
-                if link == nil, let replacing { access = replacing.requestedAccess }
+                if link == nil, let replacing {
+                    access = replacing.requestedAccess
+                    tools = replacing.developerAccess ?? DeveloperAccess()
+                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -175,7 +190,7 @@ struct PairingView: View {
         operation = Task {
             defer { authorizing = false }
             do {
-                let authorization = try await store.service.authorize(result, access: access)
+                let authorization = try await store.service.authorize(result, access: access, tools: tools)
                 try Task.checkCancellation()
                 try await store.install(authorization, replacing: oldID)
                 didPair()

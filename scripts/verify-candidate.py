@@ -9,10 +9,12 @@ import struct
 import sys
 
 
+TOOLS = ['terminal-read', 'terminal-interact', 'preview-tabs', 'preview-web', 'preview-blocked']
 REVIEW = ['review-turn', 'review-patch', 'review-thread', 'review-files',
           'review-large', 'review-git', 'review-trees', 'review-binding']
 CAPTURES = {
     'iphone': {
+        'testCandidateDeveloperTools': TOOLS,
         'testCandidateCodeReview': REVIEW,
         'testCandidateNotifications': ['notification-request', 'notification-settings'],
         'testCandidateAttention': ['stages', 'attention'],
@@ -29,6 +31,7 @@ CAPTURES = {
         'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
+        'testCandidateDeveloperTools': TOOLS,
         'testCandidateCodeReview': REVIEW,
         'testCandidateNotifications': ['notification-request', 'notification-settings'],
         'testCandidateAttention': ['attention', 'read'],
@@ -45,7 +48,8 @@ CAPTURES = {
 
 PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandidateKeyboard'}
 FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments',
-                'testCandidateSidebarActivity', 'testCandidateNotifications', 'testCandidateCodeReview'}
+                'testCandidateSidebarActivity', 'testCandidateNotifications', 'testCandidateCodeReview',
+                'testCandidateDeveloperTools'}
 
 
 def capture_methods(lane, focus):

@@ -11,7 +11,7 @@ struct RPCControl: Encodable {
 }
 
 enum RPCStream: Hashable, Sendable {
-    case shell, thread
+    case shell, thread, terminalList, terminalOutput, previewEvents
     case command(CommandID)
 }
 
@@ -20,7 +20,7 @@ enum RPCReply: Sendable {
     case catalog(ModelCatalog)
     case ticket(AttachmentTicket)
     case launched(LaunchReceipt)
-    case review(any ReviewAnswer)
+    case auxiliary(any AuxiliaryAnswer)
 }
 
 /// 一个路由表只属于一条 socket。注销的请求连 values 都不再解码。
@@ -28,7 +28,7 @@ struct RPCSubscriptions: Sendable {
     private var counter: UInt64 = 0
     private var active: [RPCStream: String] = [:]
     private var methods: [CommandID: String] = [:]
-    private var reviews: [CommandID: any ReviewRequest.Type] = [:]
+    private var auxiliary: [CommandID: any AuxiliaryRequest.Type] = [:]
 
     subscript(_ stream: RPCStream) -> String? { active[stream] }
 
@@ -39,11 +39,11 @@ struct RPCSubscriptions: Sendable {
     mutating func retire(_ command: CommandID) {
         active[.command(command)] = nil
         methods[command] = nil
-        reviews[command] = nil
+        auxiliary[command] = nil
     }
 
     fileprivate func method(_ id: CommandID) -> String? { methods[id] }
-    fileprivate func review(_ id: CommandID) -> (any ReviewRequest.Type)? { reviews[id] }
+    fileprivate func request(_ id: CommandID) -> (any AuxiliaryRequest.Type)? { auxiliary[id] }
 
     mutating func start<T: RPCPayload>(_ stream: RPCStream, _ payload: T) throws -> Data {
         guard active[stream] == nil else { throw T3Error.liveProtocol }
@@ -53,7 +53,7 @@ struct RPCSubscriptions: Sendable {
         active[stream] = request.id
         if case .command(let id) = stream {
             methods[id] = T.method
-            reviews[id] = T.self as? any ReviewRequest.Type
+            auxiliary[id] = T.self as? any AuxiliaryRequest.Type
         }
         return encoded
     }
@@ -75,6 +75,9 @@ struct RPCSubscriptions: Sendable {
 enum RPCFrame: Decodable, Sendable {
     case shell(String, [ShellChange])
     case thread(String, [ThreadChange])
+    case terminals(String, [TerminalMetadata])
+    case output(String, [TerminalEvent])
+    case previews(String, [PreviewEvent])
     case exit(RPCStream, T3Error?)
     case receipt(CommandID, Result<UInt64, T3Error>)
     case reply(CommandID, RPCReply)
@@ -106,6 +109,9 @@ enum RPCFrame: Decodable, Sendable {
                     case "orchestration:operate": denial = .operateDenied
                     case "filesystem:read": denial = .fileReadDenied
                     case "source-control:write": denial = .gitDenied
+                    case "terminal:read": denial = .terminalReadDenied
+                    case "terminal:operate": denial = .terminalOperateDenied
+                    case "preview:operate": denial = .previewDenied
                     default: break
                     }
                 } else if problem.reason == "scope_not_granted" {
@@ -149,8 +155,12 @@ enum RPCFrame: Decodable, Sendable {
                     case "Success":
                         let body = try fields.nestedContainer(keyedBy: Keys.self, forKey: .exit)
                         do {
-                            if let request = requests.review(command) {
-                                self = .reply(command, .review(try request.decodeAnswer(body.superDecoder(forKey: .value))))
+                            if let request = requests.request(command) {
+                                if request.returnsVoid {
+                                    self = .reply(command, .auxiliary(EmptyResult()))
+                                } else {
+                                    self = .reply(command, .auxiliary(try request.decodeAnswer(body.superDecoder(forKey: .value))))
+                                }
                                 return
                             }
                             switch requests.method(command) {
@@ -170,10 +180,10 @@ enum RPCFrame: Decodable, Sendable {
                         }
                     case "Failure":
                         let asset = requests.method(command) == ReadAttachment.method
-                        let review = requests.review(command)
-                        let legacy = review?.permission.denied ?? (asset ? .fileReadDenied : .operateDenied)
+                        let request = requests.request(command)
+                        let legacy = request?.permission.denied ?? (asset ? .fileReadDenied : .operateDenied)
                         let denial = exit.denial(legacy: legacy)
-                        let failure = denial ?? (asset ? exit.assetError : nil) ?? review?.rejection ?? .commandRejected
+                        let failure = denial ?? (asset ? exit.assetError : nil) ?? request?.rejection ?? .commandRejected
                         self = .receipt(command, .failure(failure))
                     default: throw T3Error.liveProtocol
                     }
@@ -182,13 +192,23 @@ enum RPCFrame: Decodable, Sendable {
                 switch exit._tag {
                 case "Success": self = .exit(stream, nil)
                 case "Failure":
-                    self = .exit(stream, exit.denial(legacy: .readDenied) ?? .liveProtocol)
+                    let isTerminal = stream == .terminalList || stream == .terminalOutput
+                    self = .exit(stream, exit.denial(legacy: isTerminal ? .terminalReadDenied : .readDenied) ??
+                        (isTerminal ? .terminalChanged : .liveProtocol))
                 default: throw T3Error.liveProtocol
                 }
             } else if stream == .shell {
                 self = .shell(id, try fields.decode([ShellChange].self, forKey: .values))
             } else if stream == .thread {
                 self = .thread(id, try fields.decode([ThreadChange].self, forKey: .values))
+            } else if stream == .previewEvents {
+                do { self = .previews(id, try fields.decode([PreviewEvent].self, forKey: .values)) }
+                catch { self = .exit(stream, .invalidResponse) }
+            } else if stream == .terminalList || stream == .terminalOutput {
+                do {
+                    if stream == .terminalList { self = .terminals(id, try fields.decode([TerminalMetadata].self, forKey: .values)) }
+                    else { self = .output(id, try fields.decode([TerminalEvent].self, forKey: .values)) }
+                } catch { self = .exit(stream, .invalidResponse) }
             } else { throw T3Error.liveProtocol }
         default: throw T3Error.liveProtocol
         }

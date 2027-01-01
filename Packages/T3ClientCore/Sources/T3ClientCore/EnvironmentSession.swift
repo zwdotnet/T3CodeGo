@@ -62,6 +62,19 @@ public actor EnvironmentSession {
         return try SocketUpgrade(ticket: ticket, grant: grant, access: access, service: service)
     }
 
+    func currentAccess() async throws -> SessionAccess {
+        let (_, access): (SessionState, SessionAccess) = try await read(.session)
+        return access
+    }
+
+    func previewUpgrade(_ tab: PreviewTab) async throws -> (PreviewUpgrade, SessionAccess) {
+        let (ticket, access): (SocketTicket, SessionAccess) = try await read(.mediaTicket)
+        try checkActive()
+        guard let grant else { throw T3Error.sessionExpired }
+        guard access.serverBrowser else { throw T3Error.previewUnavailable }
+        return try (PreviewUpgrade(ticket: ticket, grant: grant, tab: tab, now: service.now()), access)
+    }
+
     private func checkActive() throws {
         try Task.checkCancellation()
         if closed { throw CancellationError() }
@@ -92,11 +105,13 @@ public actor EnvironmentSession {
         try checkActive()
         let state: SessionState = try await service.http.request(.session, on: profile.baseURL, using: active)
         var access = try state.access(for: active)
+        access.serverBrowser = host.capabilities.serverBrowser == true
         if access.canOperate, host.capabilities.attachmentUploads == true {
             access.uploads = UploadLimits(images: true, files: host.capabilities.fileAttachments?.maxUploadBytes,
                                          questions: host.capabilities.questionAttachments == true)
         }
         try checkActive()
+        if endpoint == .session, let value = state as? T { return (value, access) }
         let value: T = try await service.http.request(endpoint, on: profile.baseURL, using: active)
         try checkActive()
         return (value, access)

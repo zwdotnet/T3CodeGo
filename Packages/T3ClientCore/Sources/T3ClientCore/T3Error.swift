@@ -14,6 +14,8 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case fileReadDenied, fileUnavailable, filePreviewUnsupported
     case gitDenied, reviewChanged, dirtyCheckout, invalidBranch, branchOccupied, checkpointMissing
     case gitUnconfirmed, bindingUnconfirmed, worktreeUnconfirmed
+    case terminalReadDenied, terminalOperateDenied, terminalChanged, terminalInput, terminalUnconfirmed, terminalUnsupported
+    case previewDenied, previewUnavailable, previewGone, previewOrigin, previewSetup, previewLoad
 
     public var errorDescription: String? {
         switch self {
@@ -69,6 +71,18 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .worktreeUnconfirmed: return "创建结果待核对。请刷新工作树列表，若已有同名分支，请直接核对其目录。"
         case .modelUnavailable: return "当前提供方未提供此选项，请刷新模型列表。"
         case .launchUnconfirmed: return "尚未确认首条消息，请核对后再试。"
+        case .terminalReadDenied: return "缺少终端读取权限。请在电脑授权后，重新配对并选择终端只读或交互。"
+        case .terminalOperateDenied: return "终端仅可查看。执行命令需要电脑授权并在配对时选择终端交互。"
+        case .terminalChanged: return "终端已关闭或进程发生变化，请重新选择终端。"
+        case .terminalUnsupported: return "电脑不支持按进程校验输入，请重新选择终端并使用只读模式。"
+        case .terminalInput: return "输入为空或过长，请分次输入。"
+        case .terminalUnconfirmed: return "电脑尚未确认，请先核对终端和输出。输入不会自动重发。"
+        case .previewDenied: return "新建电脑预览需要网页操作权限，请在电脑授权后重新配对。"
+        case .previewUnavailable: return "电脑的浏览器不可用。请检查 T3 Server 的浏览器支持，或选择手机直连。"
+        case .previewSetup: return "电脑浏览器缺少运行依赖或沙盒配置，请在电脑上完成设置。"
+        case .previewGone: return "预览标签已关闭或不属于当前会话，请刷新列表。"
+        case .previewOrigin: return "仅允许当前电脑的开发端口和同源页面。请核对端口、路径与跳转目标。"
+        case .previewLoad: return "页面无法载入。请检查开发服务、证书和系统 WebKit 兼容性。"
         }
     }
 }
