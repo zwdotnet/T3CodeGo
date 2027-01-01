@@ -79,6 +79,27 @@ final class WorkspaceStore: ObservableObject {
         return listing
     }
     var canLoadHistory: Bool { livePhase == .synchronized && !offline && !loadingHistory }
+    var reviewTarget: ReviewTarget? {
+        guard livePhase == .synchronized, !offline, !suspended, !changingConnection,
+              let active, let thread, let project, let window, window.threadId == thread.id,
+              project.id == thread.projectId else { return nil }
+        return ReviewTarget(profile: active, windowID: window.windowID, project: project, thread: thread)
+    }
+
+    func openReview(_ target: ReviewTarget) async throws -> ReviewSession {
+        guard reviewTarget == target, let live else { throw T3Error.reviewChanged }
+        #if DEBUG && targetEnvironment(simulator)
+        if session == nil, SimulatorCapture.requested == .review { return ReviewSample.session(target) }
+        #endif
+        let client = try await live.review(target)
+        guard reviewTarget == target else { throw T3Error.reviewChanged }
+        return client
+    }
+
+    func applyReview(_ plan: ReviewPlan) async throws -> ReviewResult {
+        guard let live, canCreateThread, access?.canWriteGit == true else { throw T3Error.gitDenied }
+        return try await live.applyReview(plan)
+    }
     var thread: ThreadListing? {
         guard let workspace, let id = workspace.threadId else { return nil }
         return workspace.snapshot.thread(id)

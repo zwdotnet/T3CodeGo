@@ -66,10 +66,11 @@ struct PairingView: View {
                         Picker("申请权限", selection: $access) {
                             Text("只读").tag(PairingAccess.readOnly)
                             Text("读取和操作").tag(PairingAccess.interactive)
+                            Text("操作与 Git").tag(PairingAccess.sourceControl)
                         }
                         .pickerStyle(.segmented)
                         .accessibilityIdentifier("pair.access")
-                        Text("两种模式均申请读取会话中的电脑文件和图片。发送消息和中断运行需要选择“读取和操作”。")
+                        Text("均申请读取会话和电脑文件。发送消息需要操作权限。选择“操作与 Git”还会申请源代码管理写权限，可切换分支和创建工作树。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .disabled(authorizing)

@@ -1,12 +1,13 @@
 import Foundation
 
 public enum PairingAccess: String, Codable, Sendable {
-    case readOnly, interactive
+    case readOnly, interactive, sourceControl
 
     func scopes(separateFileAccess: Bool) -> [String] {
         var result = ["orchestration:read"]
-        if self == .interactive { result.append("orchestration:operate") }
+        if self != .readOnly { result.append("orchestration:operate") }
         if separateFileAccess { result.append("filesystem:read") }
+        if self == .sourceControl { result.append("source-control:write") }
         return result
     }
 }
@@ -42,6 +43,7 @@ public struct SessionAccess: Equatable, Sendable {
     public let canOperate: Bool
     public let kind: TokenKind
     public internal(set) var canReadFiles = false
+    public internal(set) var canWriteGit = false
     public internal(set) var uploads = UploadLimits()
 }
 
@@ -115,9 +117,10 @@ struct SessionState: Decodable {
         guard sessionMethod == grant.kind.method, sessionId?.isEmpty != true,
               grant.sessionId == nil || sessionId == grant.sessionId else { throw T3Error.sessionChanged }
         guard permissions.contains("orchestration:read") else { throw T3Error.readDenied }
-        let canOperate = grant.profile.requestedAccess == .interactive && permissions.contains("orchestration:operate")
+        let canOperate = grant.profile.requestedAccess != .readOnly && permissions.contains("orchestration:operate")
         let canReadFiles = permissions.contains("filesystem:read") || !separateFileAccess
-        return SessionAccess(canOperate: canOperate, kind: grant.kind, canReadFiles: canReadFiles)
+        let git = canOperate && grant.profile.requestedAccess == .sourceControl && permissions.contains("source-control:write")
+        return SessionAccess(canOperate: canOperate, kind: grant.kind, canReadFiles: canReadFiles, canWriteGit: git)
     }
 }
 

@@ -113,6 +113,7 @@ actor ConnectionStorage {
         var updated = directory
         updated.retired = directory.retired.filter { id in
             let server = id.uuidString
+            UserDefaults.standard.removeObject(forKey: "review.origins." + server)
             database.deleteServer(serverId: server)
             let cached = database.loadSessionsSync(CachedWorkspace.self, serverId: server, archived: false)
             do {

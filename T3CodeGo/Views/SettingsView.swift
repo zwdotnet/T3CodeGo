@@ -147,6 +147,9 @@ struct SettingsView: View {
                         Label(access.canReadFiles ? "可读取电脑文件和图片" : "需重新配对才能读取电脑文件和图片",
                               systemImage: access.canReadFiles ? "doc" : "lock")
                             .font(.footnote).foregroundColor(.secondary)
+                        Label(access.canWriteGit ? "可切换分支和管理工作树" : "Git 只读 · 写入需配对时选“操作与 Git”",
+                              systemImage: access.canWriteGit ? "arrow.triangle.branch" : "lock")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
                     Button("重新配对") { panel = .replace }
                     Button("移除这台电脑", role: .destructive) { removing = active }

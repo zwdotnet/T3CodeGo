@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography, media, attention, sidebar, notifications
+    case pairing, connected, offline, conversation, typography, media, attention, sidebar, notifications, review
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -31,18 +31,19 @@ enum SimulatorCapture: String {
         let profile = ConnectionProfile(id: UUID(), baseURL: try PairingLink(Self.sampleLink()).baseURL,
                                         environmentId: "studio", label: "工作室电脑", serverVersion: "0.1.18",
                                         requestedAccess: .interactive)
-        let chat = self == .conversation || self == .typography || self == .media
+        let chat = self == .conversation || self == .typography || self == .media || self == .review
         let projects: String
         switch self {
         case .attention: projects = Self.attentionShell
         case .sidebar: projects = Self.sidebarShell
         case .notifications: projects = Self.notificationShell
+        case .review: projects = ReviewSample.shell
         default: projects = chat ? Self.chatShell : Self.shell
         }
         let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data(projects.utf8))
         let source: String
         switch self {
-        case .conversation: source = Self.conversationThread
+        case .conversation, .review: source = Self.conversationThread
         case .media: source = Self.mediaThread
         case .attention: source = Self.stages
         case .sidebar: source = Self.thinking
@@ -64,6 +65,7 @@ enum SimulatorCapture: String {
             try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
         }
         var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: true)
+        access.canWriteGit = self == .review
         access.uploads = UploadLimits(images: true, files: 52_428_800, questions: true)
         let models = try JSONDecoder().decode(ModelCatalog.self, from: Data(Self.catalog.utf8))
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
@@ -78,6 +80,7 @@ enum SimulatorCapture: String {
             others = [Self.finishedThread]
         case .attention: others = [Self.runningStage, Self.finishedThread]
         case .notifications: others = [Self.thread]
+        case .review: others = []
         default: others = [chat ? Self.thinking : Self.empty]
         }
         let alternatives = try others.map { json -> LiveUpdate in

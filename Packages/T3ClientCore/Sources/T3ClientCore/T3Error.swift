@@ -12,6 +12,8 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case queueChanged, requestChanged, interactionPending, interactionUnknown
     case attachmentUnsupported, attachmentLimit, attachmentExpired, modelUnavailable, launchUnconfirmed
     case fileReadDenied, fileUnavailable, filePreviewUnsupported
+    case gitDenied, reviewChanged, dirtyCheckout, invalidBranch, branchOccupied, checkpointMissing
+    case gitUnconfirmed, bindingUnconfirmed, worktreeUnconfirmed
 
     public var errorDescription: String? {
         switch self {
@@ -56,6 +58,15 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .fileReadDenied: return "当前配对缺少电脑文件读取权限。请在电脑生成允许读取文件的新链接，然后重新配对。"
         case .fileUnavailable: return "电脑找不到这个文件或无法读取，请检查文件路径和访问权限。"
         case .filePreviewUnsupported: return "电脑无法直接预览这个格式，请下载后打开。"
+        case .gitDenied: return "缺少 Git 写入权限。请在电脑允许源代码管理写入，重新配对时选择“操作与 Git”。"
+        case .reviewChanged: return "仓库、分支或会话已经变化，请刷新后重新核对。"
+        case .dirtyCheckout: return "工作区有未提交修改。请先在电脑处理，再刷新状态。"
+        case .invalidBranch: return "请使用有效且未占用的新分支名。"
+        case .branchOccupied: return "分支已在其他目录检出，请通过工作树切换。"
+        case .checkpointMissing: return "本轮检查点不可用，请在电脑核实后刷新。"
+        case .gitUnconfirmed: return "分支结果待核对。请刷新查看实际分支，必要时同步会话分支。"
+        case .bindingUnconfirmed: return "会话绑定待核对。请刷新检查分支和目录，可从工作树列表重新选择。"
+        case .worktreeUnconfirmed: return "创建结果待核对。请刷新工作树列表，若已有同名分支，请直接核对其目录。"
         case .modelUnavailable: return "当前提供方未提供此选项，请刷新模型列表。"
         case .launchUnconfirmed: return "尚未确认首条消息，请核对后再试。"
         }

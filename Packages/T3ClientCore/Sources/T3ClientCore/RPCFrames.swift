@@ -20,6 +20,7 @@ enum RPCReply: Sendable {
     case catalog(ModelCatalog)
     case ticket(AttachmentTicket)
     case launched(LaunchReceipt)
+    case review(any ReviewAnswer)
 }
 
 /// 一个路由表只属于一条 socket。注销的请求连 values 都不再解码。
@@ -27,6 +28,7 @@ struct RPCSubscriptions: Sendable {
     private var counter: UInt64 = 0
     private var active: [RPCStream: String] = [:]
     private var methods: [CommandID: String] = [:]
+    private var reviews: [CommandID: any ReviewRequest.Type] = [:]
 
     subscript(_ stream: RPCStream) -> String? { active[stream] }
 
@@ -37,9 +39,11 @@ struct RPCSubscriptions: Sendable {
     mutating func retire(_ command: CommandID) {
         active[.command(command)] = nil
         methods[command] = nil
+        reviews[command] = nil
     }
 
     fileprivate func method(_ id: CommandID) -> String? { methods[id] }
+    fileprivate func review(_ id: CommandID) -> (any ReviewRequest.Type)? { reviews[id] }
 
     mutating func start<T: RPCPayload>(_ stream: RPCStream, _ payload: T) throws -> Data {
         guard active[stream] == nil else { throw T3Error.liveProtocol }
@@ -47,13 +51,16 @@ struct RPCSubscriptions: Sendable {
         let request = RPCRequest(id: counter, payload: payload)
         let encoded = try JSONEncoder().encode(request)
         active[stream] = request.id
-        if case .command(let id) = stream { methods[id] = T.method }
+        if case .command(let id) = stream {
+            methods[id] = T.method
+            reviews[id] = T.self as? any ReviewRequest.Type
+        }
         return encoded
     }
 
     mutating func cancel(_ stream: RPCStream) throws -> Data? {
         guard let id = active.removeValue(forKey: stream) else { return nil }
-        if case .command(let command) = stream { methods[command] = nil }
+        if case .command(let command) = stream { retire(command) }
         return try JSONEncoder().encode(RPCControl("Interrupt", id))
     }
 
@@ -98,6 +105,7 @@ enum RPCFrame: Decodable, Sendable {
                     case "orchestration:read": return .readDenied
                     case "orchestration:operate": denial = .operateDenied
                     case "filesystem:read": denial = .fileReadDenied
+                    case "source-control:write": denial = .gitDenied
                     default: break
                     }
                 } else if problem.reason == "scope_not_granted" {
@@ -141,6 +149,10 @@ enum RPCFrame: Decodable, Sendable {
                     case "Success":
                         let body = try fields.nestedContainer(keyedBy: Keys.self, forKey: .exit)
                         do {
+                            if let request = requests.review(command) {
+                                self = .reply(command, .review(try request.decodeAnswer(body.superDecoder(forKey: .value))))
+                                return
+                            }
                             switch requests.method(command) {
                             case ReadModelCatalog.method:
                                 self = .reply(command, .catalog(try body.decode(ModelCatalog.self, forKey: .value)))
@@ -158,8 +170,10 @@ enum RPCFrame: Decodable, Sendable {
                         }
                     case "Failure":
                         let asset = requests.method(command) == ReadAttachment.method
-                        let denial = exit.denial(legacy: asset ? .fileReadDenied : .operateDenied)
-                        let failure = denial ?? (asset ? exit.assetError : nil) ?? .commandRejected
+                        let review = requests.review(command)
+                        let legacy = review?.permission.denied ?? (asset ? .fileReadDenied : .operateDenied)
+                        let denial = exit.denial(legacy: legacy)
+                        let failure = denial ?? (asset ? exit.assetError : nil) ?? review?.rejection ?? .commandRejected
                         self = .receipt(command, .failure(failure))
                     default: throw T3Error.liveProtocol
                     }

@@ -320,6 +320,66 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateCodeReview() {
+        executionTimeAllowance = 480
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "review"
+        app.launch()
+        let more = app.buttons["navigation.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 150))
+        func tap(_ button: XCUIElement) {
+            waitForTap(button)
+            button.tap()
+        }
+        func tab(_ label: String) { tap(app.segmentedControls.buttons[label].firstMatch) }
+        func closeDetail() {
+            let close = app.buttons["review.closeDetail"]
+            tap(close)
+            waitForRemoval(close)
+        }
+        tap(more)
+        tap(app.buttons.matching(NSPredicate(format: "identifier == 'navigation.review' OR label == '代码审阅'")).firstMatch)
+        let patch = app.buttons["review.patch.0"]
+        waitForTap(patch)
+        XCTAssertFalse(app.buttons["review.patch.1"].exists)
+        capture(device + "-review-turn")
+        tap(patch)
+        waitForTap(app.buttons["review.currentFile"])
+        capture(device + "-review-patch")
+        closeDetail()
+        tap(app.buttons["review.range"])
+        tap(app.buttons["整个会话"].firstMatch)
+        waitForTap(app.buttons["review.patch.1"])
+        capture(device + "-review-thread")
+        tab("文件")
+        let log = app.buttons["review.entry.渲染日志.txt"]
+        waitForTap(log)
+        capture(device + "-review-files")
+        tap(log)
+        waitForTap(app.buttons["review.original"])
+        XCTAssertTrue(app.descendants(matching: .any)["review.truncated"].firstMatch.exists)
+        capture(device + "-review-large")
+        closeDetail()
+        tab("Git")
+        waitForTap(app.buttons["review.change.界面/预览.swift"])
+        capture(device + "-review-git")
+        tab("工作树")
+        let checkout = app.buttons["review.worktree.feature/export"]
+        waitForTap(checkout)
+        capture(device + "-review-trees")
+        tap(checkout)
+        waitForTap(app.buttons["review.confirm"])
+        capture(device + "-review-binding")
+        closeDetail()
+        tap(app.buttons["review.done"])
+        XCTAssertTrue(more.waitForExistence(timeout: 30))
+    }
+
+    @MainActor
     func testCandidateNotifications() {
         executionTimeAllowance = 360
         let pad = UIDevice.current.userInterfaceIdiom == .pad

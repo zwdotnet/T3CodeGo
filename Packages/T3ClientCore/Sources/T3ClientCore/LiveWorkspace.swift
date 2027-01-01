@@ -37,6 +37,7 @@ public actor LiveWorkspace {
     private var historyIssue: T3Error?
     private var terminalError: T3Error?
     private var submitting = Set<CommandID>()
+    private var changingRepository = false
     private var interacting = Set<InteractionID>()
     private var awaitingReceipt: [CommandID: ReceiptWaiter] = [:]
     private var publishTask: Task<Void, Never>?
@@ -251,6 +252,9 @@ public actor LiveWorkspace {
                 } else if error == .fileReadDenied, var limited = access {
                     limited.canReadFiles = false
                     observe(limited)
+                } else if error == .gitDenied, var limited = access {
+                    limited.canWriteGit = false
+                    observe(limited)
                 } else {
                     revokeIfNeeded(error, epoch)
                 }
@@ -369,6 +373,50 @@ public actor LiveWorkspace {
                                 loadingHistory: historyRequest != nil, historyIssue: historyIssue,
                                 selectionID: selectionID, openingThreadId: opening?.id)
         await sink?(update)
+    }
+}
+
+extension LiveWorkspace: ReviewTransport {
+    public func review(_ target: ReviewTarget) throws -> ReviewSession {
+        _ = try selected(target.scope, target.windowID, epoch)
+        try target.validate(shell, writing: false)
+        return ReviewSession(target: target, epoch: epoch, transport: self)
+    }
+
+    func reviewRPC<R: ReviewRequest>(_ request: R, target: ReviewTarget, epoch: UUID) async throws -> R.Answer {
+        _ = try selected(target.scope, target.windowID, epoch)
+        let binding = request as? BindWorkspace
+        try target.validate(shell, writing: R.permission == .git || binding != nil)
+        let id = binding?.commandId ?? CommandID(UUID().uuidString)!
+        let result = try await transmit(request, id: id, connection: epoch)
+        _ = try selected(target.scope, target.windowID, epoch)
+        if binding == nil { try target.validate(shell, writing: false) }
+        guard let access, case .review(let value) = result, let answer = value as? R.Answer else {
+            throw T3Error.invalidResponse
+        }
+        try R.permission.check(access)
+        return answer
+    }
+
+    func reviewShell(target: ReviewTarget, epoch: UUID, writing: Bool) async throws -> ShellSnapshot {
+        _ = try selected(target.scope, target.windowID, epoch)
+        let result = try await checkedShell(epoch)
+        _ = try selected(target.scope, target.windowID, epoch)
+        try shell.apply(.snapshot(result))
+        queuePublication()
+        if writing {
+            guard let access else { throw T3Error.network }
+            try ReviewPermission.git.check(access)
+        }
+        return result
+    }
+
+    public func applyReview(_ plan: ReviewPlan) async throws -> ReviewResult {
+        guard !changingRepository else { throw T3Error.interactionPending }
+        changingRepository = true
+        defer { changingRepository = false }
+        let session = try review(plan.repository.target)
+        return try await session.execute(plan)
     }
 }
 
@@ -514,7 +562,9 @@ extension LiveWorkspace {
         guard var limited = access else { return }
         if limited.canOperate {
             limited = SessionAccess(canOperate: current.canOperate, kind: limited.kind,
-                                    canReadFiles: limited.canReadFiles, uploads: current.uploads)
+                                    canReadFiles: limited.canReadFiles,
+                                    canWriteGit: current.canOperate && current.canWriteGit && limited.canWriteGit,
+                                    uploads: current.uploads)
         }
         limited.canReadFiles = limited.canReadFiles && current.canReadFiles
         if limited != access {
@@ -538,7 +588,10 @@ extension LiveWorkspace {
     private func transmit<Command: RPCPayload>(_ command: Command, id: CommandID, connection: UUID) async throws -> RPCReply {
         try Task.checkCancellation()
         let readOnly = Command.method == ReadModelCatalog.method || Command.method == ReadAttachment.method
-        guard let access, readOnly || access.canOperate else { throw T3Error.operateDenied }
+        guard let access else { throw T3Error.network }
+        if let request = Command.self as? any ReviewRequest.Type {
+            try request.permission.check(access)
+        } else if !readOnly && !access.canOperate { throw T3Error.operateDenied }
         guard let socket, connection == epoch, phase == .synchronized, terminalError == nil else { throw T3Error.network }
         let frame = try routes.start(.command(id), command)
         return try await withTaskCancellationHandler {
