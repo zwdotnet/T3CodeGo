@@ -119,15 +119,18 @@ final class ConversationActivityTests: XCTestCase {
         XCTAssertEqual(ReadingItem.finalReplyIDs(in: rows, unfinishedRuns: [], running: false), ["message-b", "message-d", "message-e"])
     }
 
-    func testAttentionSurvivesProgressAndReappearsForNewResults() throws {
+    func testAttentionKeepsRunningThreadsAndClearsReadResults() throws {
         func thread(_ fields: String) throws -> ThreadListing {
             let raw = #"{"id":"t","projectId":"p","title":"Test","updatedAt":"2026-01-01T02:00:00Z",\#(fields)}"#
             return try JSONDecoder().decode(ThreadListing.self, from: Data(raw.utf8))
         }
-        let active = try thread(#""status":"running","activeRunId":"one""#)
-        let seen = try XCTUnwrap(active.attention(after: nil))
+        let active = try thread(#""status":"running","activeRunId":"one","activityRunStartedAt":"2026-01-01T01:00:00Z","lastVisitedAt":"2026-01-01T01:01:00Z""#)
+        XCTAssertEqual(active.attention(after: nil), .running("one"))
+        // 构建 11 会把运行中的会话写为已读，升级后应立即恢复显示。
+        let seen = try JSONDecoder().decode(ThreadListing.Attention.self, from: Data(#"{"running":{"_0":"one"}}"#.utf8))
+        XCTAssertEqual(active.attention(after: seen), .running("one"))
         let progress = try thread(#""status":"idle","activityRunStatus":"running","activeRunId":"one""#)
-        XCTAssertNil(progress.attention(after: seen))
+        XCTAssertEqual(progress.attention(after: seen), .running("one"))
         let done = try thread(#""status":"completed","latestRunId":"one""#)
         let result = try XCTUnwrap(done.attention(after: seen))
         let saved = try JSONDecoder().decode(ThreadListing.Attention.self, from: JSONEncoder().encode(result))
@@ -139,5 +142,41 @@ final class ConversationActivityTests: XCTestCase {
         XCTAssertNil(try thread(#""status":"completed","latestRunQuiet":true"#).attention(after: nil))
         XCTAssertNil(try thread(#""status":"running","lineage":{"relationshipToParent":"subagent"}"#).attention(after: nil))
         XCTAssertNil(try thread(#""status":"waiting""#).attention(after: nil))
+    }
+
+    func testProjectsFollowVisibleActivityAcrossShellUpdates() throws {
+        let json = #"""
+        {"snapshotSequence":3,"projects":[
+          {"id":"empty","title":"A","workspaceRoot":"/empty"},
+          {"id":"new","title":"B","workspaceRoot":"/new"},
+          {"id":"old","title":"B","workspaceRoot":"/old"},
+          {"id":"live","title":"C","workspaceRoot":"/live"}],
+         "threads":[
+          {"id":"child","projectId":"empty","title":"Child","status":"running","lineage":{"relationshipToParent":"subagent"},"updatedAt":"2026-03-08T09:00:00Z"},
+          {"id":"a","projectId":"old","title":"A","status":"idle","updatedAt":"2026-03-03T08:00:00+08:00"},
+          {"id":"b","projectId":"new","title":"B","status":"completed","updatedAt":"2026-03-03T00:00:00.500Z"},
+          {"id":"c","projectId":"live","title":"C","status":"running","updatedAt":"2026-03-01T00:00:00Z"},
+          {"id":"d","projectId":"new","title":"D","status":"idle","updatedAt":"2026-02-28T00:00:00Z"}],
+         "archivedThreads":[{"id":"e","projectId":"empty","title":"E","status":"completed","updatedAt":"2026-03-09T00:00:00Z"}]}
+        """#
+        let decoder = JSONDecoder()
+        var shell = try decoder.decode(ShellSnapshot.self, from: Data(json.utf8))
+        func order() -> [String] {
+            shell.projectsByActivity(in: shell.listedThreads(archived: false)).map(\.id.rawValue)
+        }
+        XCTAssertEqual(order(), ["live", "new", "old", "empty"])
+        let started = #"""
+        {"kind":"thread.updated","sequence":4,"location":"active","thread":{
+          "id":"a","projectId":"old","title":"A","status":"idle","activityRunStatus":"starting","updatedAt":"2026-03-04T00:00:00Z"}}
+        """#
+        let finished = #"""
+        {"kind":"thread.updated","sequence":5,"location":"active","thread":{
+          "id":"a","projectId":"old","title":"A","status":"completed","updatedAt":"2026-03-05T00:00:00Z"}}
+        """#
+        try shell.apply(decoder.decode(ShellChange.self, from: Data(started.utf8)))
+        XCTAssertEqual(order(), ["old", "live", "new", "empty"])
+        try shell.apply(decoder.decode(ShellChange.self, from: Data(finished.utf8)))
+        XCTAssertEqual(order(), ["live", "old", "new", "empty"])
+        XCTAssertEqual(shell.projects.map(\.id.rawValue), ["empty", "new", "old", "live"])
     }
 }

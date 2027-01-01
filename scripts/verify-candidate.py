@@ -12,6 +12,7 @@ import sys
 CAPTURES = {
     'iphone': {
         'testCandidateAttention': ['stages', 'attention'],
+        'testCandidateSidebarActivity': ['sidebar-running', 'sidebar-read'],
         'testCandidateQueuedAttachments': ['picker', 'photos', 'draft-preview'],
         'testCandidateMedia': ['media', 'second', 'first', 'inline', 'document'],
         'testChatPreview': ['standard', 'expanded', 'long'],
@@ -25,6 +26,7 @@ CAPTURES = {
     },
     'ipad': {
         'testCandidateAttention': ['attention', 'read'],
+        'testCandidateSidebarActivity': ['sidebar-running', 'sidebar-read'],
         'testCandidateQueuedAttachments': ['before-queue', 'running', 'send-now'],
         'testCandidateMedia': ['media', 'document', 'export'],
         'testChatPreview': ['standard', 'long'],
@@ -36,7 +38,7 @@ CAPTURES = {
 }
 
 PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandidateKeyboard'}
-FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments'}
+FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments', 'testCandidateSidebarActivity'}
 
 
 def capture_methods(lane, focus):

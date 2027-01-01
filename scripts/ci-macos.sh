@@ -70,9 +70,12 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == testCandidateSidebarActivity ]]; then
+            package_test+=(--filter 'ConversationActivityTests/test(Attention|Projects)')
+            expected=2
         elif [[ "$focus" == attention ]]; then
             package_test+=(--filter ConversationActivityTests)
-            expected=5
+            expected=6
         elif [[ "$focus" == media ]]; then
             package_test+=(--filter MediaAccessTests)
             expected=3

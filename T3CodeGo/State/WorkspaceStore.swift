@@ -89,7 +89,7 @@ final class WorkspaceStore: ObservableObject {
 
     func markRead(_ listing: ThreadListing, connection: UUID) {
         guard connection == active?.id, !changingConnection, !suspended, !cachedWindow,
-              window?.threadId == listing.id, thread == listing, workspace?.needsAttention(listing) == true else { return }
+              window?.threadId == listing.id, thread == listing, case .completed? = workspace?.attention(for: listing) else { return }
         workspace?.markRead(listing)
         shellChanged = true
         writeCheckpoint()

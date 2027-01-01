@@ -72,22 +72,19 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
         case completed(String)
     }
 
-    /// 运行进度会不断改变 updatedAt。按运行和阶段区分已读，完成后只再提醒一次。
+    /// 运行中的会话始终可见。只对已完成的结果应用本机和桌面的已读记录。
     public func attention(after read: Attention?) -> Attention? {
         guard !isSubagent else { return nil }
-        let activity: Attention
-        let occurredAt: String?
         if isExecuting {
-            occurredAt = activityRunStartedAt ?? latestRunStartedAt
-            activity = .running(activeRunId?.rawValue ?? latestRunId?.rawValue ?? occurredAt ?? "")
-        } else {
-            guard !waitingForInput, latestRunQuiet != true,
-                  status == "completed" || (status == "idle" && latestRunCompletedAt != nil) else { return nil }
-            occurredAt = latestRunCompletedAt ?? updatedAt
-            activity = .completed(latestRunId?.rawValue ?? latestRunCompletedAt ?? updatedAt)
+            let started = activityRunStartedAt ?? latestRunStartedAt
+            return .running(activeRunId?.rawValue ?? latestRunId?.rawValue ?? started ?? "")
         }
+        guard !waitingForInput, latestRunQuiet != true,
+              status == "completed" || (status == "idle" && latestRunCompletedAt != nil) else { return nil }
+        let occurredAt = latestRunCompletedAt ?? updatedAt
+        let activity = Attention.completed(latestRunId?.rawValue ?? occurredAt)
         guard read != activity else { return nil }
-        if let visited = lastVisitedAt.flatMap(Self.date), let event = occurredAt.flatMap(Self.date),
+        if let visited = lastVisitedAt.flatMap(Self.date), let event = Self.date(occurredAt),
            visited >= event { return nil }
         return activity
     }
@@ -136,6 +133,14 @@ public struct ShellSnapshot: Codable, Equatable, Sendable {
             if lhs.running != rhs.running { return lhs.running }
             return lhs.date > rhs.date
         }.map(\.thread)
+    }
+
+    /// 按已排序的可见会话首次出现的顺序排列项目。空项目沿用快照顺序排在最后。
+    public func projectsByActivity(in listedThreads: [ThreadListing]) -> [ProjectSummary] {
+        var remaining = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
+        var ordered = listedThreads.compactMap { remaining.removeValue(forKey: $0.projectId) }
+        ordered.append(contentsOf: projects.filter { remaining[$0.id] != nil })
+        return ordered
     }
 }
 

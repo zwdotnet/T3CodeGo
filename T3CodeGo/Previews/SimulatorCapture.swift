@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography, media, attention
+    case pairing, connected, offline, conversation, typography, media, attention, sidebar
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -32,13 +32,19 @@ enum SimulatorCapture: String {
                                         environmentId: "studio", label: "工作室电脑", serverVersion: "0.1.18",
                                         requestedAccess: .interactive)
         let chat = self == .conversation || self == .typography || self == .media
-        let projects = self == .attention ? Self.attentionShell : (chat ? Self.chatShell : Self.shell)
+        let projects: String
+        switch self {
+        case .attention: projects = Self.attentionShell
+        case .sidebar: projects = Self.sidebarShell
+        default: projects = chat ? Self.chatShell : Self.shell
+        }
         let shell = try JSONDecoder().decode(ShellSnapshot.self, from: Data(projects.utf8))
         let source: String
         switch self {
         case .conversation: source = Self.conversationThread
         case .media: source = Self.mediaThread
         case .attention: source = Self.stages
+        case .sidebar: source = Self.thinking
         case .typography: source = Self.typographyThread
         default: source = Self.thread
         }
@@ -52,7 +58,7 @@ enum SimulatorCapture: String {
         if self == .conversation {
             let file = MessageDispatch.Attachment(type: .image, id: "draft", name: "草稿.png", mimeType: "image/png", sizeBytes: 512)
             try await delivery.save(MessageDraft(version: 2, text: "", attachments: [file]), in: scope)
-        } else if !chat && self != .attention {
+        } else if !chat && self != .attention && self != .sidebar {
             try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
         }
         var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: true)
@@ -61,11 +67,20 @@ enum SimulatorCapture: String {
         let update = LiveUpdate(phase: self == .offline ? .reconnecting : .synchronized,
                                 access: self == .offline ? nil : access,
                                 shell: shell, timeline: timeline, loadingHistory: false, historyIssue: nil)
-        let others = self == .attention ? [Self.runningStage, Self.finishedThread] : [chat ? Self.thinking : Self.empty]
+        var alternateShell = shell
+        let others: [String]
+        switch self {
+        case .sidebar:
+            // 切入下一个样例时带回新投影，模拟原会话结束且桌面已读。
+            try alternateShell.apply(JSONDecoder().decode(ShellChange.self, from: Data(Self.sidebarCompletion.utf8)))
+            others = [Self.finishedThread]
+        case .attention: others = [Self.runningStage, Self.finishedThread]
+        default: others = [chat ? Self.thinking : Self.empty]
+        }
         let alternatives = try others.map { json -> LiveUpdate in
             var other = ThreadTimeline(snapshot: try JSONDecoder().decode(ThreadBoundedSnapshot.self, from: Data(json.utf8)))
             try other.apply(.synchronized)
-            return LiveUpdate(phase: .synchronized, access: access, shell: shell, timeline: other,
+            return LiveUpdate(phase: .synchronized, access: access, shell: alternateShell, timeline: other,
                               loadingHistory: false, historyIssue: nil)
         }
         store.showCapture(profile, update: update, models: models, alternatives: alternatives)
@@ -158,6 +173,26 @@ enum SimulatorCapture: String {
         {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2","updatedAt":"2026-08-01T07:10:00Z",
          "runtimeMode":"approval-required","interactionMode":"default","modelSelection":{"instanceId":"local","model":"studio-code"}}],
      "archivedThreads":[]}
+    """#
+
+    private static let sidebarShell = #"""
+    {"snapshotSequence":28,"projects":[
+       {"id":"empty","title":"印刷素材","workspaceRoot":"/workspace/Assets"},
+       {"id":"archive","title":"出版设计","workspaceRoot":"/workspace/Print"},
+       {"id":"p","title":"图像工作室","workspaceRoot":"/workspace/Studio"}],
+     "threads":[
+       {"id":"book","projectId":"archive","title":"校对画册目录","status":"completed","latestRunId":"book-run",
+        "latestRunCompletedAt":"2026-12-31T07:35:00Z","updatedAt":"2026-12-31T07:35:00Z"},
+       {"id":"t2","projectId":"p","title":"整理色板","status":"running","activeRunId":"r2",
+        "activityRunStartedAt":"2026-12-31T07:10:00Z","lastVisitedAt":"2026-12-31T07:31:00Z",
+        "updatedAt":"2026-12-31T07:31:00Z","runtimeMode":"approval-required","interactionMode":"default",
+        "modelSelection":{"instanceId":"local","model":"studio-code"}}],"archivedThreads":[]}
+    """#
+
+    private static let sidebarCompletion = #"""
+    {"kind":"thread.updated","sequence":29,"location":"active","thread":{
+      "id":"t2","projectId":"p","title":"整理色板","status":"completed","latestRunId":"r2",
+      "latestRunCompletedAt":"2026-12-31T07:32:00Z","lastVisitedAt":"2026-12-31T07:34:00Z","updatedAt":"2026-12-31T07:32:00Z"}}
     """#
 
     private static let attentionShell = #"""

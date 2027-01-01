@@ -60,7 +60,7 @@ struct WorkspaceSidebar: View {
         let threads = store.workspace?.snapshot.listedThreads(archived: state.archived) ?? []
         VStack(spacing: 0) {
             if let workspace = store.workspace, !state.archived, !state.searching {
-                attention(threads.filter(workspace.needsAttention), projects: workspace.snapshot.projects)
+                attention(threads.filter { workspace.attention(for: $0) != nil }, projects: workspace.snapshot.projects)
             }
             navigation
             if state.searching { searchField }
@@ -127,37 +127,41 @@ struct WorkspaceSidebar: View {
 
     @ViewBuilder
     private func attention(_ threads: [ThreadListing], projects: [ProjectSummary]) -> some View {
-        if !threads.isEmpty {
-            Button {
-                Haptic.selection()
-                withAnimation(state.attentionExpanded ? MotionCurves.foldClose : MotionCurves.foldOpen) {
-                    state.attentionExpanded.toggle()
-                }
-            } label: {
-                HStack {
-                    Text("关注会话").font(.system(size: 14, weight: .medium))
-                    Spacer()
+        Button {
+            Haptic.selection()
+            withAnimation(state.attentionExpanded ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                state.attentionExpanded.toggle()
+            }
+        } label: {
+            HStack {
+                Text("关注会话").font(.system(size: 14, weight: .medium))
+                Spacer()
+                if threads.isEmpty {
+                    Text("暂无动态").font(.caption).foregroundColor(theme.textTertiary)
+                } else {
                     Image(systemName: state.attentionExpanded ? "chevron.down" : "chevron.right").font(.caption)
                 }
-                .foregroundColor(theme.textSecondary)
-                .padding(.horizontal, 18).frame(minHeight: 44).contentShape(Rectangle())
             }
-            .accessibilityValue(state.attentionExpanded ? "已展开" : "已收起")
-            .accessibilityIdentifier("sidebar.attention")
-            if state.attentionExpanded {
-                let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.title) })
-                let count = min(threads.count, verticalSizeClass == .compact ? 1 : 3)
-                ScrollView(.vertical, showsIndicators: threads.count > count) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(threads) { thread in
-                            row(thread, duplicate: false, attentionProject: names[thread.projectId] ?? "")
-                        }
-                    }.padding(.horizontal, 10)
-                }
-                .frame(height: CGFloat(count) * 50).padding(.bottom, 6)
-            }
-            Divider()
+            .foregroundColor(theme.textSecondary)
+            .padding(.horizontal, 18).frame(minHeight: 44).contentShape(Rectangle())
         }
+        .disabled(threads.isEmpty)
+        .accessibilityLabel("关注会话")
+        .accessibilityValue(threads.isEmpty ? "暂无动态" : (state.attentionExpanded ? "已展开" : "已收起"))
+        .accessibilityIdentifier("sidebar.attention")
+        if state.attentionExpanded && !threads.isEmpty {
+            let names = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.title) })
+            let count = min(threads.count, verticalSizeClass == .compact ? 1 : 3)
+            ScrollView(.vertical, showsIndicators: threads.count > count) {
+                LazyVStack(spacing: 0) {
+                    ForEach(threads) { thread in
+                        row(thread, duplicate: false, attentionProject: names[thread.projectId] ?? "")
+                    }
+                }.padding(.horizontal, 10)
+            }
+            .frame(height: CGFloat(count) * 50).padding(.bottom, 6)
+        }
+        Divider()
     }
 
     private var navigation: some View {
@@ -244,7 +248,7 @@ struct WorkspaceSidebar: View {
         let snapshot = workspace.snapshot
         let rows = Dictionary(grouping: threads, by: \.projectId)
         let duplicates = Dictionary(grouping: snapshot.projects, by: \.title)
-        let visible = snapshot.projects.filter { project in
+        let visible = snapshot.projectsByActivity(in: threads).filter { project in
             let items = rows[project.id] ?? []
             if state.archived && items.isEmpty && project.archivedAt == nil { return false }
             if !state.archived && project.archivedAt != nil && items.isEmpty { return false }

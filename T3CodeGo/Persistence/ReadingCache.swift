@@ -21,12 +21,12 @@ struct CachedWorkspace: Codable, Equatable {
         self.projectId = thread?.projectId ?? snapshot.projects.first { $0.id == projectId }?.id ?? snapshot.projects.first?.id
     }
 
-    func needsAttention(_ thread: ThreadListing) -> Bool {
-        thread.attention(after: readActivities?[thread.id.rawValue]) != nil
+    func attention(for thread: ThreadListing) -> ThreadListing.Attention? {
+        thread.attention(after: readActivities?[thread.id.rawValue])
     }
 
     mutating func markRead(_ thread: ThreadListing) {
-        guard let activity = thread.attention(after: readActivities?[thread.id.rawValue]) else { return }
+        guard let activity = attention(for: thread), case .completed = activity else { return }
         if readActivities == nil { readActivities = [:] }
         readActivities?[thread.id.rawValue] = activity
     }

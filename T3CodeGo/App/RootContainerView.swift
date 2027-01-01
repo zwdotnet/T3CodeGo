@@ -275,7 +275,7 @@ struct RootContainerView: View {
     private var visibleUnreadThread: ThreadListing? {
         guard scenePhase == .active, panel == nil, pending == nil, !drawerOpen,
               !store.cachedWindow, !store.loading, !store.offline, let thread = store.thread,
-              store.window?.threadId == thread.id, store.workspace?.needsAttention(thread) == true else { return nil }
+              store.window?.threadId == thread.id, case .completed? = store.workspace?.attention(for: thread) else { return nil }
         return thread
     }
 

@@ -320,6 +320,53 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testCandidateSidebarActivity() {
+        executionTimeAllowance = 480
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let device = pad ? "ipad" : "iphone"
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "sidebar"
+        app.launch()
+        let title = app.staticTexts["navigation.title"]
+        let drawer = app.buttons["navigation.drawer"]
+        let section = app.buttons["sidebar.attention"]
+        let running = app.buttons["attention.thread.t2"]
+        let finished = app.buttons["attention.thread.book"]
+        let studio = app.buttons["project.p"]
+        let printProject = app.buttons["project.archive"]
+        let empty = app.buttons["project.empty"]
+
+        XCTAssertTrue(app.buttons["composer.interrupt"].waitForExistence(timeout: 150))
+        XCTAssertEqual(title.label, "整理色板")
+        if !pad { drawer.tap() }
+        XCTAssertTrue(running.waitForExistence(timeout: 90))
+        XCTAssertTrue(finished.waitForExistence(timeout: 90))
+        XCTAssertLessThan(section.frame.minY, running.frame.minY)
+        XCTAssertLessThan(running.frame.minY, finished.frame.minY)
+        XCTAssertLessThan(finished.frame.minY, app.buttons["sidebar.active"].frame.minY)
+        XCTAssertLessThan(studio.frame.minY, printProject.frame.minY)
+        XCTAssertLessThan(printProject.frame.minY, empty.frame.minY)
+        capture(device + "-sidebar-running")
+
+        finished.tap()
+        let opened = NSPredicate(format: "label == %@", "校对画册目录")
+        wait(for: [expectation(for: opened, evaluatedWith: title)], timeout: 90)
+        XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 90))
+        if !pad { drawer.tap() }
+        XCTAssertTrue(section.waitForExistence(timeout: 90))
+        waitForRemoval(finished)
+        XCTAssertFalse(running.exists)
+        XCTAssertFalse(section.isEnabled)
+        XCTAssertTrue(app.buttons["thread.book"].exists)
+        XCTAssertTrue(app.buttons["thread.t2"].exists)
+        XCTAssertLessThan(printProject.frame.minY, studio.frame.minY)
+        XCTAssertLessThan(studio.frame.minY, empty.frame.minY)
+        capture(device + "-sidebar-read")
+    }
+
+    @MainActor
     func testCandidateQueuedAttachments() throws {
         executionTimeAllowance = 720
         let pad = UIDevice.current.userInterfaceIdiom == .pad
@@ -334,10 +381,10 @@ final class T3CodeGoUITests: XCTestCase {
             XCTAssertTrue(app.buttons["composer.send"].waitForExistence(timeout: 120))
             capture("ipad-before-queue")
             running.tap()
-            // 先等新会话的输入框和异步附件，切换中的旧侧栏不能作为已读判据。
+            // 选择运行中的会话后仍能在关注栏查看进度。
             XCTAssertTrue(app.buttons["composer.interrupt"].waitForExistence(timeout: 180))
             XCTAssertTrue(app.buttons["chat.thumbnail.input"].waitForExistence(timeout: 120))
-            XCTAssertFalse(running.exists)
+            XCTAssertTrue(running.exists)
             capture("ipad-running")
             let process = try app.buttons["chat.process.2:t2first"].snapshot()
             let sendNow = try app.buttons["inline.sendNow.next"].snapshot()
