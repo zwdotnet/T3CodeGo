@@ -331,6 +331,14 @@ final class T3CodeGoUITests: XCTestCase {
         app.launch()
         let more = app.buttons["navigation.more"]
         XCTAssertTrue(more.waitForExistence(timeout: 150))
+        func openMenu(_ button: XCUIElement) {
+            // SwiftUI Menu 的标签与系统按钮共享一个框，XCTest 可能只把命中归给后者。
+            XCTAssertTrue(button.waitForExistence(timeout: 25))
+            XCTAssertTrue(button.isEnabled)
+            let frame = button.frame
+            XCTAssertFalse(frame.isEmpty)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        }
         func tap(_ button: XCUIElement) {
             waitForTap(button)
             button.tap()
@@ -341,7 +349,7 @@ final class T3CodeGoUITests: XCTestCase {
             tap(close)
             waitForRemoval(close)
         }
-        tap(more)
+        openMenu(more)
         tap(app.buttons.matching(NSPredicate(format: "identifier == 'navigation.review' OR label == '代码审阅'")).firstMatch)
         let patch = app.buttons["review.patch.0"]
         waitForTap(patch)
@@ -351,7 +359,7 @@ final class T3CodeGoUITests: XCTestCase {
         waitForTap(app.buttons["review.currentFile"])
         capture(device + "-review-patch")
         closeDetail()
-        tap(app.buttons["review.range"])
+        openMenu(app.buttons["review.range"])
         tap(app.buttons["整个会话"].firstMatch)
         waitForTap(app.buttons["review.patch.1"])
         capture(device + "-review-thread")

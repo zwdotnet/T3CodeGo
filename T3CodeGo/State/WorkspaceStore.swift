@@ -838,7 +838,8 @@ extension WorkspaceStore {
         let bytes: Data
         #if DEBUG && targetEnvironment(simulator)
         if session == nil, samples[scope.threadId] != nil,
-           SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media || SimulatorCapture.requested == .attention {
+           SimulatorCapture.requested == .conversation || SimulatorCapture.requested == .media ||
+           SimulatorCapture.requested == .attention || SimulatorCapture.requested == .review {
             bytes = try SimulatorCapture.image(source)
         } else {
             bytes = try await live.imageData(source, name: name, mimeType: mimeType, scope: scope)
