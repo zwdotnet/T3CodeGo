@@ -92,7 +92,7 @@ final class WorkspaceNotifications: ObservableObject {
     }
 
     func update(from previous: ShellSnapshot, to current: ShellSnapshot, session: EnvironmentSession,
-                inBackground: Bool, timeline: ThreadTimeline?, canOperate: Bool) {
+                inBackground: Bool, timeline: ThreadTimeline?, canOperate: Bool, live: LiveWorkspace? = nil) {
         guard enabled, previous.threads != current.threads else { return }
         let server = session.profile.id.uuidString
         for event in current.notificationChanges(since: previous) {
@@ -109,10 +109,10 @@ final class WorkspaceNotifications: ObservableObject {
                           let request = timeline.pendingRequests.first(where: { $0.id == summary.id && $0.approval != nil }) {
                     let approval = NotificationApproval(scope: scope, summary: summary, request: request, canOperate: canOperate)
                     post(summary, in: scope, approval: approval)
-                } else {
+                } else if let live {
                     // 列表早于详情到达或当前正在看其他会话。仅取该请求的首窗，不切换订阅。
                     lookups[thread.id] = Task { [weak self] in
-                        let result = try? await session.thread(thread)
+                        let result = try? await live.notificationThread(thread)
                         guard let self, !Task.isCancelled else { return }
                         lookups[thread.id] = nil
                         guard let result else { return }

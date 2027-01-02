@@ -11,16 +11,16 @@ struct GalleryImage {
     let cacheKey: String
     let load: () async throws -> Data
 
-    init(reference: String, cacheScope: String, load: @escaping () async throws -> Data) {
+    init(reference: String, cacheScope: String, connection: UUID, load: @escaping () async throws -> Data) {
         self.reference = reference
         self.cacheScope = cacheScope
-        self.cacheKey = DiskImageCache.cacheKey(for: cacheScope + "|" + reference)
+        self.cacheKey = DiskImageCache.cacheKey(for: cacheScope + "|" + reference, namespace: connection)
         self.load = load
     }
 
     static func attachment(id: String, name: String, mimeType: String?, workspace: WorkspaceStore,
                            scope: DeliveryScope) -> GalleryImage {
-        GalleryImage(reference: "attachment:" + id, cacheScope: scope.attachmentCacheScope) {
+        GalleryImage(reference: "attachment:" + id, cacheScope: scope.attachmentCacheScope, connection: scope.connectionId) {
             try await workspace.imageData(source: .attachment(id), name: name, mimeType: mimeType, in: scope)
         }
     }

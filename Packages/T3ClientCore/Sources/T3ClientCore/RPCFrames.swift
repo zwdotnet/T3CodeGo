@@ -183,7 +183,9 @@ enum RPCFrame: Decodable, Sendable {
                         let request = requests.request(command)
                         let legacy = request?.permission.denied ?? (asset ? .fileReadDenied : .operateDenied)
                         let denial = exit.denial(legacy: legacy)
-                        let failure = denial ?? (asset ? exit.assetError : nil) ?? request?.rejection ?? .commandRejected
+                        // 新建可能在提交首条消息后才读取投影失败。普通 Failure 无法证明未提交。
+                        let fallback: T3Error = requests.method(command) == ThreadLaunch.method ? .launchUnconfirmed : .commandRejected
+                        let failure = denial ?? (asset ? exit.assetError : nil) ?? request?.rejection ?? fallback
                         self = .receipt(command, .failure(failure))
                     default: throw T3Error.liveProtocol
                     }

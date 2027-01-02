@@ -124,13 +124,24 @@ public actor LiveWorkspace {
         socket?.close()
     }
 
+    /// 新子会话的链接可能比列表事件先到。只在原连接和阅读窗口内补取列表。
+    public func refreshShell(for scope: DeliveryScope, windowID: UUID) async throws -> ShellSnapshot {
+        let connection = epoch
+        _ = try selected(scope, windowID, connection)
+        let result = try await checkedShell(connection)
+        _ = try selected(scope, windowID, connection)
+        try shell.apply(.snapshot(result))
+        queuePublication()
+        return shell
+    }
+
     /// 同一台电脑只更换线程订阅。省略 afterSequence 让服务器在这条流上给出首窗和同步标记。
     /// 先注销旧路由再发送 Interrupt，即使 A→B→A 的迟到包也不会进入新窗口。
     public func openThread(_ thread: ThreadListing, selectionID: UUID, restoring saved: TimelineSlice?) async throws {
         try Task.checkCancellation()
         guard let channel = socket, access != nil, terminalError == nil, shellCaughtUp,
               phase != .reconnecting else { throw T3Error.network }
-        guard let listed = shell.thread(thread.id), !listed.isSubagent, listed.projectId == thread.projectId else {
+        guard let listed = shell.thread(thread.id), listed.projectId == thread.projectId else {
             throw T3Error.threadUnavailable
         }
         let cancel = try routes.cancel(.thread)
@@ -244,6 +255,11 @@ public actor LiveWorkspace {
     }
 
     private func consume(_ frame: RPCFrame, channel: any RPCSocket) async throws {
+        if case .exit(_, let error?) = frame {
+            revokeIfNeeded(error, epoch)
+            if let terminalError { throw terminalError }
+            limitTools(error)
+        }
         let requestID: String
         var replaceShell = false
         switch frame {
@@ -268,7 +284,6 @@ public actor LiveWorkspace {
             return
         case .exit(let stream, let error) where stream == .terminalList || stream == .terminalOutput:
             let failure = error ?? T3Error.terminalChanged
-            limitTools(failure)
             if let watch = terminalWatch {
                 if stream == .terminalList { await stopWatching(watch.id, error: failure) }
                 else { await endOutput(watch, error: failure) }
@@ -286,6 +301,7 @@ public actor LiveWorkspace {
                 } else if error == .fileReadDenied, var limited = access {
                     limited.canReadFiles = false
                     observe(limited)
+                    await publish()
                 } else if error == .gitDenied, var limited = access {
                     limited.canWriteGit = false
                     observe(limited)
@@ -437,11 +453,8 @@ extension LiveWorkspace: ReviewTransport {
     }
 
     func reviewShell(target: ReviewTarget, epoch: UUID, writing: Bool) async throws -> ShellSnapshot {
-        _ = try selected(target.scope, target.windowID, epoch)
-        let result = try await checkedShell(epoch)
-        _ = try selected(target.scope, target.windowID, epoch)
-        try shell.apply(.snapshot(result))
-        queuePublication()
+        guard self.epoch == epoch else { throw T3Error.network }
+        let result = try await refreshShell(for: target.scope, windowID: target.windowID)
         if writing {
             guard let access else { throw T3Error.network }
             try RPCPermission.git.check(access)
@@ -557,7 +570,8 @@ extension LiveWorkspace {
         guard initial.matches(command, in: shell) else { throw command.conflict }
         let fresh = try await interactionSnapshot([command.target], scope: scope, windowID: windowID, connection: connection)
         let current = try selected(scope, windowID, connection)
-        guard current.matches(command, in: shell), fresh.matches(command, in: shell) else {
+        guard current.acceptsVerification(fresh.sequence, for: command.target),
+              current.matches(command, in: shell), fresh.matches(command, in: shell) else {
             timeline?.reconcileInteractions(from: fresh, targets: [command.target])
             queuePublication()
             throw command.conflict
@@ -578,7 +592,8 @@ extension LiveWorkspace {
         timeline?.reconcileInteractions(from: fresh, targets: selectedTargets)
         queuePublication()
         let current = try selected(scope, windowID, connection)
-        guard targets.allSatisfy(fresh.containsInteraction), fresh.sequence >= current.sequence else {
+        guard targets.allSatisfy(fresh.containsInteraction), fresh.sequence >= current.sequence,
+              targets.allSatisfy({ current.acceptsVerification(fresh.sequence, for: $0) }) else {
             throw T3Error.interactionUnknown
         }
         return current
@@ -593,6 +608,23 @@ extension LiveWorkspace {
             return try await checkedSnapshot(scope, windowID, connection, detail: true)
         }
         return first
+    }
+
+    /// 后台通知读取其他会话时也必须使用当前实时连接的权限和代次。
+    public func notificationThread(_ thread: ThreadListing) async throws -> (snapshot: ThreadBoundedSnapshot, access: SessionAccess) {
+        let connection = epoch
+        guard phase == .synchronized, terminalError == nil, let request = thread.pendingRuntimeRequest,
+              shell.thread(thread.id)?.pendingRuntimeRequest == request else { throw T3Error.requestChanged }
+        do {
+            let result = try await session.thread(thread)
+            guard connection == epoch, phase == .synchronized, terminalError == nil else { throw T3Error.network }
+            observe(result.access)
+            guard let access, shell.thread(thread.id)?.pendingRuntimeRequest == request else { throw T3Error.requestChanged }
+            return (result.snapshot, access)
+        } catch {
+            revokeIfNeeded(error, connection)
+            throw error
+        }
     }
 
     private func observe(_ current: SessionAccess) {
@@ -621,6 +653,7 @@ extension LiveWorkspace {
              .keychain, .redirect, .proofRejected, .unsupportedVersion:
             access = nil
             terminalError = problem
+            for id in Array(awaitingReceipt.keys) { finish(id, with: .failure(problem)) }
             socket?.close()
         default: break
         }
@@ -757,13 +790,14 @@ extension LiveWorkspace {
             _ = try activeWatch(watch.id, operating: output != nil && watch.interactive)
             if let metadata {
                 let initial = metadata.contains { $0.type == "snapshot" }
-                for event in metadata { try event.apply(to: &watch.items, thread: watch.target.scope.threadId) }
-                if let selected = watch.selected {
-                    let item = watch.items.first { $0.id == selected }
-                    if item == nil || (watch.process != nil && item?.pid != watch.pid) {
-                        await endOutput(watch, error: .terminalChanged)
-                    }
-                } else if initial, let item = watch.items.first(where: { $0.id == watch.preferred }) ??
+                var changed = false
+                for event in metadata {
+                    try event.apply(to: &watch.items, thread: watch.target.scope.threadId)
+                    if watch.selected != nil && !watch.selectionValid { changed = true }
+                }
+                if changed {
+                    await endOutput(watch, error: .terminalChanged)
+                } else if watch.selected == nil, initial, let item = watch.items.first(where: { $0.id == watch.preferred }) ??
                             watch.items.first(where: { $0.status == .running }) ?? watch.items.first {
                     try await subscribeOutput(watch, item: item, grid: nil)
                 }
@@ -785,6 +819,7 @@ extension LiveWorkspace {
 
     private func subscribeOutput(_ watch: TerminalWatch, item: TerminalItem, grid: TerminalGrid?) async throws {
         guard let socket, terminalWatch === watch, item.threadId == watch.target.scope.threadId else { throw T3Error.terminalChanged }
+        if grid != nil, !watch.items.contains(where: { item.sameProcess(as: $0) }) { throw T3Error.terminalChanged }
         let cancel = try routes.cancel(.terminalOutput)
         watch.select(item.id, interacting: grid != nil)
         watch.publish()
@@ -801,13 +836,14 @@ extension LiveWorkspace {
         }
     }
 
-    public func selectTerminal(_ id: String, subscription: UUID, grid: TerminalGrid?) async throws {
+    public func selectTerminal(_ id: String, subscription: UUID, grid: TerminalGrid?, expected: TerminalItem? = nil) async throws {
         let watch = try activeWatch(subscription, operating: grid != nil)
         guard let before = watch.items.first(where: { $0.id == id }) else { throw T3Error.terminalChanged }
+        if grid != nil, let expected, !before.sameProcess(as: expected) { throw T3Error.terminalChanged }
         if grid != nil { try await verifyTools(watch.target) }
         _ = try activeWatch(subscription, operating: grid != nil)
         guard let item = watch.items.first(where: { $0.id == id }),
-              grid == nil || (item.status == .running && item.pid == before.pid && item.cwd == before.cwd) else {
+              grid == nil || item.sameProcess(as: before) else {
             throw T3Error.terminalChanged
         }
         try await subscribeOutput(watch, item: item, grid: grid)
@@ -928,6 +964,7 @@ extension LiveWorkspace {
                 }
             } onCancel: { media.close() }
         } catch {
+            revokeIfNeeded(error, connection)
             let problem = watch.failure ?? (error as? T3Error) ?? .network
             await stopPreview(watch)
             throw problem
@@ -993,11 +1030,16 @@ extension LiveWorkspace {
             guard fresh.projects.contains(where: { $0.id == command.projectId && $0.archivedAt == nil }) else {
                 throw T3Error.threadUnavailable
             }
-            try access?.uploads.verify(command.initialMessage.attachments)
-            let reply = try await transmit(command, id: command.commandId, connection: connection)
-            guard case .launched(let receipt) = reply, receipt.threadId == command.threadId,
-                  receipt.projection.thread.id == command.threadId,
-                  receipt.projection.thread.projectId == command.projectId else { throw T3Error.threadMismatch }
+            guard let access, access.canOperate else { throw T3Error.operateDenied }
+            try access.uploads.verify(command.initialMessage.attachments)
+            do {
+                let reply = try await transmit(command, id: command.commandId, connection: connection)
+                guard case .launched(let receipt) = reply, receipt.threadId == command.threadId,
+                      receipt.projection.thread.id == command.threadId,
+                      receipt.projection.thread.projectId == command.projectId else { throw T3Error.threadMismatch }
+            } catch T3Error.launchUnconfirmed {
+                // 仍用最初的 ID 核对，若投影还不可见则留待用户再次核对。
+            }
             fresh = try await checkedShell(connection)
         }
         // 既有 threadId 只核对，避免服务器已创建但退出回包丢失时再发一次。

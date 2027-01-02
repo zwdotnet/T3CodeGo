@@ -279,6 +279,37 @@ final class T3CodeGoUITests: XCTestCase {
     }
 
     @MainActor
+    func testSubagentThreadLink() {
+        executionTimeAllowance = 300
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = pad ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["T3GO_CAPTURE_SCENE"] = "threadLinks"
+        app.launch()
+        let link = textView(in: app, containing: "查看页码检查进度")
+        XCTAssertTrue(link.waitForExistence(timeout: 120))
+        let input = app.textViews["composer.input"]
+        waitForTap(input)
+        let draft = input.value as? String
+        XCTAssertEqual(draft, "再检查一下空列表的情况。")
+        // 正文用可划词的 UITextView，点首行文字，避开右侧留白。
+        link.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.5)).tap()
+        let parent = app.buttons["thread.parent"]
+        waitForTap(parent)
+        XCTAssertEqual(app.staticTexts["navigation.title"].label, "检查页码")
+        XCTAssertTrue(textView(in: app, containing: "目录页码已逐项核对").waitForExistence(timeout: 10))
+        XCTAssertFalse(app.alerts["无法打开文件"].exists)
+        capture(pad ? "ipad-subagent" : "iphone-subagent")
+        parent.tap()
+        waitForRemoval(parent)
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        waitForTap(input)
+        XCTAssertEqual(app.staticTexts["navigation.title"].label, "检查目录")
+        XCTAssertEqual(input.value as? String, draft)
+    }
+
+    @MainActor
     func testCandidateAttention() {
         executionTimeAllowance = 720
         let pad = UIDevice.current.userInterfaceIdiom == .pad

@@ -336,6 +336,10 @@ struct ConversationComposer: View {
             ForEach(command.initialMessage.attachments) { item in Label(item.name, systemImage: "paperclip") }
             Button("核对并继续创建", action: send).disabled(!workspace.canCreateThread || store.committing)
                 .buttonStyle(.bordered).accessibilityIdentifier("new.verify")
+            if let profile = workspace.active {
+                Button("保留待核对记录，另建对话") { Task { await store.startAnotherThread(profile: profile) } }
+                    .disabled(store.committing).accessibilityIdentifier("new.setAside")
+            }
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 18).fill(theme.composerBackground))
     }

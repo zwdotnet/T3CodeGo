@@ -9,7 +9,7 @@ extension MarkdownParser {
     /// Matches `https://...`, `http://...`, `MEDIA:/...`, and `@file:...` (including balanced parentheses
     /// like `(6)`, balanced brackets like `[终稿]`, and quoted `@file:"/path with spaces/a (1).pptx"`).
     private static let bareURLRegex = try? NSRegularExpression(
-        pattern: #"(?:(?i:@file):"[^"\n]+"|(?:https?://|(?i:MEDIA):/|(?i:@file):)(?:[^\s<>'"，。！？；：、()\[\]]+|\([^\s<>'"，。！？；：、()]*\)|\[[^\s<>'"，。！？；：、\[\]]*\])+)"#
+        pattern: #"(?:(?i:@file):"[^"\n]+"|(?:https?://|(?i:t3-thread)://|(?i:MEDIA):/|(?i:@file):)(?:[^\s<>'"，。！？；：、()\[\]]+|\([^\s<>'"，。！？；：、()]*\)|\[[^\s<>'"，。！？；：、\[\]]*\])+)"#
     )
     // MARK: - Inline Normalization & Parsing
 

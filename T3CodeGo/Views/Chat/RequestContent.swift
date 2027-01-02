@@ -6,7 +6,6 @@ struct RequestContent: View {
     @ObservedObject var store: InteractionStore
     let request: PendingRequest
     let workspace: WorkspaceStore
-    @State private var transferring = Set<String>()
 
     private var reply: InteractionStore.Reply { store.reply(to: request) }
     private var enabled: Bool { store.canAct(.request(request.id)) && reply.original == request }
@@ -115,14 +114,13 @@ struct RequestContent: View {
                     .accessibilityIdentifier("question.\(request.id).\(question.id).\(index)")
                     .accessibilityAddTraits(answer(question).selections.contains(option.id) ? .isSelected : [])
                 }
-                if let scope = store.scope, workspace.access?.uploads.questions == true || reply.attachments[question.id]?.isEmpty == false {
+                if let scope = store.scope,
+                   workspace.access?.uploads.questions == true || reply.attachments[question.id]?.isEmpty == false || store.awaitingFiles(request.id),
+                   let transfer = store.transfer(for: request, question: question.id) {
                     QuestionFiles(workspace: workspace, scope: scope, files: reply.attachments[question.id] ?? [],
-                                  append: { item in updateFiles(question.id) { $0.append(item) } },
+                                  append: { store.attach($0, to: request, question: question.id, in: scope, from: transfer) },
                                   remove: { id in updateFiles(question.id) { $0.removeAll { $0.id == id } } },
-                                  busy: { active in
-                                      if active { transferring.insert(question.id) }
-                                      else { transferring.remove(question.id) }
-                                  })
+                                  transfer: transfer)
                         .disabled(!enabled)
                 }
                 if question.acceptsText {
@@ -142,7 +140,7 @@ struct RequestContent: View {
             Button(request.mode == .message ? "以消息形式答复" : "提交答复") {
                 submit(request.answer(reply.answers, attachments: reply.attachments))
             }
-                .disabled(!enabled || !transferring.isEmpty || !request.canAnswer(reply.answers))
+                .disabled(!enabled || store.awaitingFiles(request.id) || !request.canAnswer(reply.answers))
                 .accessibilityIdentifier("question.submit.\(request.id)")
         }
     }
@@ -203,20 +201,18 @@ private struct QuestionFiles: View {
     let files: [MessageDispatch.Attachment]
     let append: (MessageDispatch.Attachment) -> Void
     let remove: (String) -> Void
-    let busy: (Bool) -> Void
-    @StateObject private var transfer = AttachmentTransferStore()
+    @ObservedObject var transfer: AttachmentTransferStore
+    @State private var presenter = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let limits = workspace.access?.uploads, limits.questions {
-                Menu { AttachmentActions(transfer: transfer, limits: limits) } label: {
+                Menu { AttachmentActions(transfer: transfer, limits: limits, presenter: presenter) } label: {
                     Label("添加答题附件", systemImage: "paperclip").font(.footnote).frame(minHeight: 34)
                 }.disabled(transfer.blocked || files.count >= UploadLimits.attachmentCount)
             }
             AttachmentTray(transfer: transfer, workspace: workspace, scope: scope, files: files, question: true,
-                           append: append, remove: remove)
+                           append: append, remove: remove, presenter: presenter)
         }
-        .onChange(of: transfer.blocked, perform: busy)
-        .onDisappear { busy(false) }
     }
 }

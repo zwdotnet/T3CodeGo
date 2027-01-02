@@ -61,6 +61,12 @@ struct ReadingWindow {
     let interactionRevision: UInt64
     var position: ReadingPosition
 
+    func needsAnchor(in next: ThreadTimeline) -> Bool {
+        guard threadId == next.threadId, projectId == next.projectId, windowID != next.windowID,
+              !position.pinned, let anchor = position.anchor, next.hasMore else { return false }
+        return !next.rows.contains { $0.id == anchor }
+    }
+
     /// 同一进程回到前台时，仍可核对磁盘切片以外已加载的正文和锚点。
     /// 冷启动只有落盘范围，继续使用与该范围同事务保存的游标。
     var restorationSlice: TimelineSlice {
@@ -131,30 +137,62 @@ actor ReadingCache {
     }
 
     private let database: LocalCacheDatabase
-    init(database: LocalCacheDatabase) { self.database = database }
+    private let directory: URL
+
+    init(database: LocalCacheDatabase, directory: URL? = nil) {
+        self.database = database
+        self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(AgentAppIdentity.current.storageDirectoryName, isDirectory: true)
+    }
 
     func flush() {
         database.flushSync()
     }
 
-    func discard(for id: UUID) {
-        database.deleteServer(serverId: id.uuidString)
-        database.flushSync()
+    private func marker(_ id: UUID) -> URL {
+        directory.appendingPathComponent("purge-" + id.uuidString)
+    }
+
+    private func blocked(_ id: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: "cache.revoked." + id.uuidString) ||
+            FileManager.default.fileExists(atPath: marker(id).path)
+    }
+
+    /// 先隔离，再等待已排队的快照。即使 SQLite 删除事务回滚或中途退出也不能重新读出原窗口。
+    func discard(for id: UUID, after pending: Task<Void, Never>? = nil) async throws {
+        UserDefaults.standard.set(true, forKey: "cache.revoked." + id.uuidString)
+        try? Data([1]).write(to: marker(id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        await pending?.value
+        try retryDiscard(for: id)
+    }
+
+    func retryDiscard(for id: UUID) throws {
+        guard blocked(id) else { return }
+        let imagesRemoved = DiskImageCache.shared.invalidateSync(namespace: id)
+        let rowsRemoved = database.deleteServerSync(serverId: id.uuidString)
+        guard imagesRemoved, rowsRemoved else { throw T3Error.storage }
+        if FileManager.default.fileExists(atPath: marker(id).path) {
+            try FileManager.default.removeItem(at: marker(id))
+        }
+        UserDefaults.standard.removeObject(forKey: "cache.revoked." + id.uuidString)
     }
 
     func workspace(for id: UUID) -> CachedWorkspace? {
-        database.loadSessionsSync(CachedWorkspace.self, serverId: id.uuidString, archived: false)
+        guard !blocked(id) else { return nil }
+        return database.loadSessionsSync(CachedWorkspace.self, serverId: id.uuidString, archived: false)
             .first { $0.version == 1 }
     }
 
     func save(_ workspace: CachedWorkspace, for id: UUID) throws {
         try Task.checkCancellation()
+        guard !blocked(id) else { throw T3Error.storage }
         database.upsertSession(id: "shell-v1", sortTimestamp: workspace.fetchedAt.timeIntervalSince1970,
                                value: workspace, serverId: id.uuidString, archived: false)
         guard self.workspace(for: id) == workspace else { throw T3Error.storage }
     }
 
     func window(for thread: ThreadListing, connection: UUID) -> ReadingWindow? {
+        guard !blocked(connection) else { return nil }
         let server = connection.uuidString
         guard let state = database.loadSessionUIStateSync(serverId: server, sessionId: thread.id.rawValue) else { return nil }
         let saved = database.loadMessagesSync(Row.self, serverId: server, sessionId: thread.id.rawValue)
@@ -171,6 +209,7 @@ actor ReadingCache {
 
     func save(_ window: ReadingWindow, for id: UUID) throws {
         try Task.checkCancellation()
+        guard !blocked(id) else { throw T3Error.storage }
         let slice = window.slice
         let rows = slice.rows
         guard rows.count <= LocalCacheDatabase.maxCachedMessagesPerSession,
@@ -197,7 +236,7 @@ actor ReadingCache {
     }
 
     func record(_ position: ReadingPosition, for window: ReadingWindow, connection: UUID) {
-        guard !Task.isCancelled,
+        guard !Task.isCancelled, !blocked(connection),
               var state = database.loadSessionUIStateSync(serverId: connection.uuidString, sessionId: window.threadId.rawValue),
               state.lastSyncedAt == window.fetchedAt.timeIntervalSince1970 else { return }
         let retained = window.slice.rows

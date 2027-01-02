@@ -89,6 +89,9 @@ public struct ThreadTimeline: Sendable {
         guard let thread = shell.threads.first(where: { $0.id == threadId && $0.projectId == projectId }) else {
             return ThreadControls(canStart: false, activeRunId: nil, archived: true)
         }
+        if thread.isProviderNativeSubagent {
+            return ThreadControls(canStart: false, activeRunId: nil, archived: false)
+        }
         let run = currentRun
         let idle = ["idle", "completed", "failed", "interrupted", "cancelled", "rolled_back"]
         let canStart = idle.contains(thread.status) && idle.contains(run?.status ?? "idle") &&
@@ -200,6 +203,8 @@ public struct ThreadTimeline: Sendable {
             messages[value.id] = value
             if let index = rows.firstIndex(where: { $0.local == true && $0.messageId == value.id }) {
                 rows[index].merge(value, replaceBody: true)
+            } else if let key = deferredItems.first(where: { $0.value.messageId == value.id })?.key {
+                deferredItems[key]?.merge(value, replaceBody: true)
             } else if isVisible(ReadingItem(value)) {
                 // 先到的消息可以立即显示，镜像条目到达后会原位接管。
                 if hasMore, let id = value.runId, runs[id]?.active != true,
@@ -221,8 +226,8 @@ public struct ThreadTimeline: Sendable {
                 row.text = prior.text
             }
             if let messageId = row.messageId, let queued = queuedUsers[messageId] { row.text = queued.text }
-            if let id = row.messageId { messages[id] = nil }
             upsert(row)
+            if let id = row.messageId { messages[id] = nil }
         case .run(let run):
             guard run.threadId == threadId else { throw T3Error.threadMismatch }
             updateRun(run)
@@ -296,11 +301,17 @@ public struct ThreadTimeline: Sendable {
                 return
             }
             rows.remove(at: index)
-        } else if hasMore, let ordinal = row.ordinal, let watermark = latestOrdinal, ordinal <= watermark {
+        }
+        if hasMore, let ordinal = row.ordinal {
+            // 无序号的临时消息也要经过历史边界判断。已经定位到左边界之前的镜像只能由该页接管。
+            let first = rows.first { $0.local == true && $0.ordinal != nil }?.ordinal
+            let beforeWindow = first.map { ordinal < $0 } ?? false
+            let historical = latestOrdinal.map { ordinal <= $0 } ?? false
             let knownRun = row.runId.map { id in
                 runs[id]?.active == true || rows.contains { $0.local == true && $0.runId == id }
             } ?? false
-            if !knownRun {
+            if beforeWindow || (historical && index == nil && !knownRun) {
+                if let id = row.messageId, let detail = messages[id] { row.merge(detail, replaceBody: true) }
                 deferredItems[row.id] = row
                 return
             }
@@ -366,6 +377,10 @@ public struct ThreadTimeline: Sendable {
 }
 
 extension ThreadTimeline {
+    func acceptsVerification(_ watermark: UInt64, for target: InteractionID) -> Bool {
+        watermark >= sequence && watermark >= (verifiedThrough[target] ?? 0)
+    }
+
     /// 核对只替换对应的运行或请求，不推进订阅序号，不重置历史位置或其他流式正文。
     mutating func reconcileInteractions(from snapshot: ThreadTimeline, targets: Set<InteractionID>) {
         guard snapshot.threadId == threadId, snapshot.projectId == projectId, snapshot.sequence >= sequence else { return }
@@ -373,6 +388,7 @@ extension ThreadTimeline {
     }
 
     private mutating func updateInteraction(_ target: InteractionID, from fresh: ThreadTimeline, through watermark: UInt64) {
+        guard acceptsVerification(watermark, for: target) else { return }
         switch target {
         case .queue(let id):
             guard let run = fresh.runs[id.rawValue] else { return }

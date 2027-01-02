@@ -21,7 +21,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "15"
+    CURRENT_PROJECT_VERSION: "16"
     CODE_SIGNING_ALLOWED[sdk=iphoneos*]: NO
     CODE_SIGNING_REQUIRED[sdk=iphoneos*]: NO
 
@@ -54,6 +54,7 @@ targets:
       - path: T3CodeGo/App/HostIdentity.swift
       - path: T3CodeGo/Persistence
       - path: T3CodeGo/State/ComposerStore.swift
+      - path: T3CodeGo/State/AttachmentTransferStore.swift
       - path: T3CodeGo/State/InteractionStore.swift
       - path: T3CodeGo/Views/Chat/MessageEditor.swift
       - path: T3CodeGo/Views/Chat/MarkdownParser.swift

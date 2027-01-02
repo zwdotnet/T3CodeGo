@@ -31,6 +31,33 @@ final class M4Tests: XCTestCase {
         try timeline.apply(JSONDecoder().decode(ThreadChange.self, from: data))
     }
 
+    func testOlderVerificationCannotResurrectCancelledQueueOrLowerWatermark() throws {
+        var live = try fixture()
+        let original = try XCTUnwrap(live.queuedMessages.first)
+        let target = InteractionID.queue(original.id)
+        let base = live.sequence
+        var earlier = live
+        try earlier.apply(.event(base + 10, live.threadId, .skipped))
+        var later = earlier
+        try later.apply(.event(base + 19, live.threadId, .skipped))
+        let run: Object = ["id": original.id.rawValue, "threadId": "thread-v2", "ordinal": 3,
+                           "userMessageId": "message-v2-queued", "status": "cancelled"]
+        try event("run.updated", run, to: &later)
+        live.reconcileInteractions(from: later, targets: [target])
+        let revision = live.interactionRevision
+        live.reconcileInteractions(from: earlier, targets: [target])
+        XCTAssertEqual(live.sequence, base)
+        XCTAssertEqual(live.interactionRevision, revision)
+        XCTAssertFalse(live.acceptsVerification(earlier.sequence, for: target))
+        try live.apply(.event(base + 10, live.threadId, .skipped))
+        for _ in 11...20 {
+            try event("run.updated", run.merging(["status": "queued"]) { _, new in new }, to: &live)
+            XCTAssertTrue(live.queuedMessages.isEmpty)
+            XCTAssertEqual(live.runStatus(original.id), "cancelled")
+        }
+        XCTAssertEqual(live.sequence, later.sequence)
+    }
+
     func testQueuePositionOriginalIdentityAndAttachmentPreservation() throws {
         var timeline = try fixture()
         let queued = try XCTUnwrap(timeline.queuedMessages.first)

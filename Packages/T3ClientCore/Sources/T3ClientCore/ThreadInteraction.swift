@@ -170,7 +170,7 @@ public struct InteractionCommand: RPCPayload, Equatable {
     private let decision: String?
     private let feedback: String?
     private let answers: [String: QuestionAnswer]?
-    let attachmentsByQuestionId: [String: [MessageDispatch.Attachment]]?
+    public let attachmentsByQuestionId: [String: [MessageDispatch.Attachment]]?
 
     private enum CodingKeys: CodingKey {
         case type, commandId, threadId, runId, queuedRunId, targetRunId, requestId, text, decision, feedback, answers
@@ -253,14 +253,13 @@ extension ThreadTimeline {
 
     func matches(_ command: InteractionCommand, in shell: ShellSnapshot) -> Bool {
         let controls = controls(in: shell)
-        guard !controls.archived, command.matches(self) else { return false }
+        guard !controls.archived, let thread = shell.thread(threadId), !thread.isProviderNativeSubagent,
+              command.matches(self) else { return false }
         if let expected = command.notificationRequest {
-            guard let current = shell.thread(threadId), !current.isSubagent,
-                  current.pendingRuntimeRequest == expected else { return false }
+            guard !thread.isSubagent, thread.pendingRuntimeRequest == expected else { return false }
         }
         guard command.sendsImmediately else { return true }
         if let active = command.targetRunId { return controls.activeRunId == active }
-        guard let thread = shell.thread(threadId) else { return false }
         return thread.activeRunId == nil && !thread.isExecuting && !thread.waitingForInput && pendingRequestCount == 0
     }
 }

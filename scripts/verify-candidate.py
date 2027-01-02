@@ -7,6 +7,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 
 
 TOOLS = ['terminal-read', 'terminal-interact', 'preview-tabs', 'preview-web', 'preview-blocked']
@@ -14,6 +15,7 @@ REVIEW = ['review-turn', 'review-patch', 'review-thread', 'review-files',
           'review-large', 'review-git', 'review-trees', 'review-binding']
 CAPTURES = {
     'iphone': {
+        'testSubagentThreadLink': ['subagent'],
         'testCandidateDeveloperTools': TOOLS,
         'testCandidateCodeReview': REVIEW,
         'testCandidateNotifications': ['notification-request', 'notification-settings'],
@@ -31,6 +33,7 @@ CAPTURES = {
         'testCandidateNewThread': ['new', 'empty-thread'],
     },
     'ipad': {
+        'testSubagentThreadLink': ['subagent'],
         'testCandidateDeveloperTools': TOOLS,
         'testCandidateCodeReview': REVIEW,
         'testCandidateNotifications': ['notification-request', 'notification-settings'],
@@ -49,10 +52,12 @@ CAPTURES = {
 PANELS = {'testCandidateHomeAndSettings', 'testCandidateNewThread', 'testCandidateKeyboard'}
 FOCUSED_ONLY = {'testCandidateMedia', 'testCandidateAttention', 'testCandidateQueuedAttachments',
                 'testCandidateSidebarActivity', 'testCandidateNotifications', 'testCandidateCodeReview',
-                'testCandidateDeveloperTools'}
+                'testCandidateDeveloperTools', 'testSubagentThreadLink'}
 
 
 def capture_methods(lane, focus):
+    if focus == 'fixes':
+        return ['testSubagentThreadLink', 'testCandidateQueuedAttachments' if lane == 'iphone' else 'testCandidateKeyboard']
     chat = {'testCandidateConversation', 'testCandidateChatMarkdown', 'testCandidateChatLayout'}
     if focus in ('chat', 'layout'):
         selected = chat.copy() if focus == 'chat' else {'testCandidateChatLayout'}
@@ -64,19 +69,58 @@ def capture_methods(lane, focus):
             or (focus == 'panels' and method in PANELS)]
 
 
-def check_logs(logs):
+def sensitive_counts(paths):
     sensitive = re.compile(
         r'(?i)(?:[?&#](?:wsTicket|token|pairingUrl)=|\b(?:Cookie|Set-Cookie|Authorization):\s*\S+'
         r'|\b(?:Bearer|DPoP)\s+[A-Za-z0-9._~-]{16,}|"(?:access_token|refresh_token)"\s*:\s*"[^"\s]+)'
     )
     counts = {}
-    for path in sorted(logs.glob('*.log')):
-        text = path.read_text(encoding='utf-8', errors='replace')
-        counts[path.name] = sum(bool(sensitive.search(line)) for line in text.splitlines())
+    for path in paths:
+        with path.open(encoding='utf-8', errors='replace') as stream:
+            counts[path] = sum(bool(sensitive.search(line)) for line in stream)
+    return counts
+
+
+def check_logs(logs):
+    counts = {path.name: count for path, count in sensitive_counts(sorted(logs.glob('*.log'))).items()}
     (logs / 'sensitive-counts.json').write_text(json.dumps(counts, indent=2))
     if any(counts.values()):
         raise SystemExit('日志出现疑似敏感字段，仅记录各文件命中行数')
     print('M5_LOGS checked', len(counts), 'sensitive=0')
+
+
+def stage_evidence(lane, build):
+    # 原始 xcresult、录屏和未命名的附件留在构建机。所有任务（包括提前失败）仅归档受检文本。
+    source = build / 'evidence'
+    output = Path(tempfile.mkdtemp(prefix='verified-', dir=build))
+    evidence = output / 'evidence'
+    evidence.mkdir()
+    extensions = {'.log', '.json', '.sha256', '.pbxproj', '.xcscheme'}
+    paths = [source / 'runner.log']
+    for directory in sorted(source.glob(lane + '.*')):
+        if directory.is_dir() and not directory.is_symlink():
+            paths.extend(p for p in sorted(directory.iterdir()) if p.suffix in extensions and p.is_file())
+    paths = [p for p in paths if p.is_file() and not p.is_symlink()]
+    counts = sensitive_counts(paths)
+    summary = {'checked': len(counts), 'sensitiveLines': sum(counts.values())}
+    (evidence / 'scan.json').write_text(json.dumps(summary, indent=2))
+    if not counts or summary['sensitiveLines']:
+        return output, False
+    for path in paths:
+        destination = evidence / path.relative_to(source)
+        destination.parent.mkdir(exist_ok=True)
+        shutil.copyfile(path, destination)
+        if path.name == 'screenshots.json':
+            for name, info in json.loads(path.read_text()).items():
+                if not re.fullmatch(lane + r'-[a-z0-9-]+', name):
+                    raise ValueError('截图名称无效')
+                image = build / 'screenshots' / (name + '.png')
+                raw = image.read_bytes()
+                if not raw.startswith(b'\x89PNG\r\n\x1a\n') or hashlib.sha256(raw).hexdigest() != info['sha256']:
+                    raise ValueError('截图与清单不符')
+                (output / 'screenshots').mkdir(exist_ok=True)
+                (output / 'screenshots' / image.name).write_bytes(raw)
+    return output, True
 
 
 def png_orientation(raw):
@@ -141,6 +185,13 @@ def collect_png(lane, logs, focus):
 
 if __name__ == '__main__':
     lane, folder, focus = sys.argv[1:]
+    if folder == '--archive':
+        output, passed = stage_evidence(lane, Path('build'))
+        with Path(focus).open('a') as report:
+            print('folder=' + output.as_posix(), file=report)
+        if not passed:
+            raise SystemExit('日志检查未通过，仅保留检查计数')
+        raise SystemExit(0)
     if folder == '--methods':
         methods = capture_methods(lane, focus)
         if not methods:

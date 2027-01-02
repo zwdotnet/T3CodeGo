@@ -201,6 +201,7 @@ final class ComposerStore: ObservableObject {
         guard let scope, available, pendingLaunch != nil || draft.hasContent else { return false }
         let token = selection
         let original = draft
+        let firstAttempt = pendingLaunch == nil
         issue = nil
         committing = true
         defer { if selection == token { committing = false } }
@@ -223,13 +224,14 @@ final class ComposerStore: ObservableObject {
             }
             do {
                 try await perform(command, scope)
-            } catch T3Error.commandRejected {
+            } catch let problem as T3Error where firstAttempt && (problem == .attachmentLimit || problem == .attachmentUnsupported) {
+                // 仅首次发送前的本地附件校验能证明本条消息从未发出。
                 try await storage.finishLaunch(command, in: scope, rejected: true)
                 let saved = try await storage.load(scope)
                 guard selection == token else { return false }
                 pendingLaunch = nil
                 draft = saved.draft
-                throw T3Error.commandRejected
+                throw problem
             }
             try await storage.finishLaunch(command, in: scope)
             guard selection == token else { return false }
@@ -240,6 +242,19 @@ final class ComposerStore: ObservableObject {
             issue = error as? T3Error ?? .network
             if issue == .storage { storageIssue = true }
             return false
+        }
+    }
+
+    func startAnotherThread(profile: ConnectionProfile) async {
+        guard let scope, let pendingLaunch, available else { return }
+        let token = selection
+        committing = true
+        defer { if selection == token { committing = false } }
+        do {
+            let next = try await storage.setAsideLaunch(pendingLaunch, in: scope, profile: profile)
+            if selection == token { select(next) }
+        } catch {
+            if selection == token { issue = .storage }
         }
     }
 

@@ -201,7 +201,10 @@ struct TerminalView: View {
             return
         }
         #endif
-        perform(screen) { try await $0.selectTerminal(id, subscription: screen.subscription, grid: interact ? grid : nil) }
+        guard let item = screen.items.first(where: { $0.id == id }) else { error = .terminalChanged; return }
+        perform(screen) {
+            try await $0.selectTerminal(id, subscription: screen.subscription, grid: interact ? grid : nil, expected: item)
+        }
     }
 
     private func submit(_ screen: TerminalScreen, suffix: String = "\r") {

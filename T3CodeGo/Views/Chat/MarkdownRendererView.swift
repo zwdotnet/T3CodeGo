@@ -57,6 +57,7 @@ struct MarkdownRendererView: View, Equatable {
     var onOpenURL: ((URL) -> Void)? = nil
     var onSaveFile: ((URL) -> Void)? = nil
     var onPairForFiles: (() -> Void)? = nil
+    var imageNamespace: UUID? = nil
 
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
@@ -69,6 +70,7 @@ struct MarkdownRendererView: View, Equatable {
             && lhs.linkContext == rhs.linkContext
             && lhs.mediaReady == rhs.mediaReady
             && (lhs.onPairForFiles == nil) == (rhs.onPairForFiles == nil)
+            && lhs.imageNamespace == rhs.imageNamespace
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
@@ -792,6 +794,7 @@ struct MarkdownRendererView: View, Equatable {
                         theme: theme,
                         isInlineCard: true,
                         cacheScope: linkContext.cacheScope,
+                        cacheNamespace: imageNamespace,
                         loadData: loader,
                         onPreview: { img in
                             onPreviewImage?(img, blockID)

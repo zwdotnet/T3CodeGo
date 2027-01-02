@@ -6,7 +6,7 @@ import UIKit
 
 /// 只供模拟器截图。独立临时目录、合成投影、无外部传输，也不启动工作区监听。
 enum SimulatorCapture: String {
-    case pairing, connected, offline, conversation, typography, media, attention, sidebar, notifications, review, tools
+    case pairing, connected, offline, conversation, typography, media, attention, sidebar, threadLinks, notifications, review, tools
 
     static var requested: Self? {
         ProcessInfo.processInfo.environment["T3GO_CAPTURE_SCENE"].flatMap(Self.init(rawValue:))
@@ -36,6 +36,7 @@ enum SimulatorCapture: String {
         switch self {
         case .attention: projects = Self.attentionShell
         case .sidebar: projects = Self.sidebarShell
+        case .threadLinks: projects = Self.linkShell
         case .notifications: projects = Self.notificationShell
         case .review, .tools: projects = ReviewSample.shell
         default: projects = chat ? Self.chatShell : Self.shell
@@ -47,6 +48,7 @@ enum SimulatorCapture: String {
         case .media: source = Self.mediaThread
         case .attention: source = Self.stages
         case .sidebar: source = Self.thinking
+        case .threadLinks: source = Self.linkParent
         case .notifications: source = Self.empty
         case .typography: source = Self.typographyThread
         default: source = Self.thread
@@ -64,7 +66,7 @@ enum SimulatorCapture: String {
         } else if !chat && self != .attention && self != .sidebar {
             try await delivery.save(MessageDraft(version: 2, text: "再检查一下空列表的情况。"), in: scope)
         }
-        var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: true)
+        var access = SessionAccess(canOperate: true, kind: .dpop, canReadFiles: self != .threadLinks)
         access.canWriteGit = self == .review
         access.canReadTerminal = self == .tools
         access.canOperateTerminal = self == .tools
@@ -83,6 +85,7 @@ enum SimulatorCapture: String {
             try alternateShell.apply(JSONDecoder().decode(ShellChange.self, from: Data(Self.sidebarCompletion.utf8)))
             others = [Self.finishedThread]
         case .attention: others = [Self.runningStage, Self.finishedThread]
+        case .threadLinks: others = [Self.linkChild]
         case .notifications: others = [Self.thread]
         case .review, .tools: others = []
         default: others = [chat ? Self.thinking : Self.empty]
@@ -336,6 +339,28 @@ enum SimulatorCapture: String {
         {"id":"reasoningEffort","role":"reasoning","label":"推理强度","type":"select","currentValue":"medium",
          "options":[{"id":"low","label":"低"},{"id":"medium","label":"中"},{"id":"high","label":"高"}]}]}},
         {"slug":"studio-mini","name":"Studio Mini"}]}]}
+    """#
+
+    private static let linkShell = #"""
+    {"snapshotSequence":20,"projects":[{"id":"p","title":"阅读器","workspaceRoot":"/workspace/Reader"}],
+     "threads":[{"id":"t","projectId":"p","title":"检查目录","status":"idle","updatedAt":"2026-12-29T00:00:00Z"},
+      {"id":"thread:delegated-task:sample%3Aone","projectId":"p","title":"检查页码","status":"completed","creationSource":"mcp",
+       "lineage":{"parentThreadId":"t","relationshipToParent":"subagent"},"updatedAt":"2026-12-29T00:00:01Z"}],
+     "archivedThreads":[]}
+    """#
+
+    private static let linkParent = #"""
+    {"snapshotSequence":5,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":1,
+     "projection":{"thread":{"id":"t","projectId":"p","title":"检查目录"},"visibleTurnItems":[],
+      "messages":[{"id":"link","threadId":"t","role":"assistant","streaming":false,
+       "text":"[查看页码检查进度](t3-thread://v2/studio/thread:delegated-task:sample%3Aone)"}]}}
+    """#
+
+    private static let linkChild = #"""
+    {"snapshotSequence":7,"historyCursor":null,"hasMoreHistory":false,"latestLocalTurnOrdinal":1,
+     "projection":{"thread":{"id":"thread:delegated-task:sample%3Aone","projectId":"p","title":"检查页码"},"visibleTurnItems":[],
+      "messages":[{"id":"answer","threadId":"thread:delegated-task:sample%3Aone","role":"assistant","streaming":false,
+       "text":"目录页码已逐项核对。"}]}}
     """#
 
     private static let notificationShell = #"""

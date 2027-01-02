@@ -201,6 +201,16 @@ struct RootContainerView: View {
     private func detail(split: Bool) -> some View {
         VStack(spacing: 0) {
             header(split: split)
+            if preview == nil, let parent = store.parentThread {
+                Button { store.open(parent) } label: {
+                    Label((parent.isSubagent ? "返回上级会话 · " : "返回主会话 · ") + parent.title,
+                          systemImage: "arrow.uturn.left")
+                        .lineLimit(1).frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .font(.footnote)
+                .accessibilityIdentifier("thread.parent")
+            }
             if let preview, previewEnabled {
                 ChatPreviewView(conversation: preview, theme: theme).id(preview)
             } else if let host = store.active, let window = store.window {
@@ -245,13 +255,15 @@ struct RootContainerView: View {
                     Button("preview.exit") { preview = nil }.accessibilityIdentifier("preview.exit")
                 } else if store.active != nil {
                     Menu {
-                        if store.thread != nil {
+                        if store.thread?.isSubagent == false {
                             Button { panel = .review } label: { Label("代码审阅", systemImage: "chevron.left.forwardslash.chevron.right") }
                                 .accessibilityIdentifier("navigation.review")
                             Button { panel = .terminal } label: { Label("终端", systemImage: "terminal") }
                                 .accessibilityIdentifier("navigation.terminal")
                             Button { panel = .webPreview } label: { Label("网页预览", systemImage: "globe") }
                                 .accessibilityIdentifier("navigation.webPreview")
+                        }
+                        if store.thread != nil {
                             Button { panel = .details } label: { Label("会话信息", systemImage: "info.circle") }
                         }
                         if let project = store.project, project.archivedAt == nil, store.canCreateThread {
@@ -272,10 +284,6 @@ struct RootContainerView: View {
     private func conversation(_ host: ConnectionProfile, window: ReadingWindow) -> some View {
         let address = DeliveryScope(profile: host, threadId: window.threadId)
         let unread = visibleUnreadThread
-        if let parent = store.parentThread {
-            Button { store.open(parent) } label: { Label("返回主会话 · " + parent.title, systemImage: "arrow.uturn.left") }
-                .font(.footnote).lineLimit(1).frame(minHeight: 38)
-        }
         if store.offline || store.issue != nil || store.saveFailed {
             HStack(spacing: 8) {
                 Image(systemName: store.offline ? "wifi.slash" : "exclamationmark.circle")
@@ -297,16 +305,21 @@ struct RootContainerView: View {
             },
             workspace: store, address: address, interactions: store.interactions, feedback: store.composer.feedback,
             mediaReady: store.livePhase == .synchronized && !store.offline,
-            fileAccessDenied: store.access?.canReadFiles == false, pairAgain: { panel = .pairAgain },
+            fileAccessDenied: store.fileAccessDenied, pairAgain: { panel = .pairAgain },
             openQueue: { panel = .queue }
         )
         .task(id: unread) {
             if let unread, !Task.isCancelled { store.markRead(unread, connection: host.id) }
         }
         InteractionBar(store: store.interactions, openRequests: { panel = .requests }, openQueue: { panel = .queue })
-        ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,
-                             info: { panel = .details }, create: create)
-            .id(address)
+        if store.thread?.isProviderNativeSubagent == true {
+            Label("子代理会话只读", systemImage: "lock").font(.footnote).foregroundColor(theme.textSecondary)
+                .frame(minHeight: 44).accessibilityIdentifier("thread.readOnly")
+        } else {
+            ConversationComposer(store: store.composer, workspace: store, address: address, theme: theme,
+                                 info: { panel = .details }, create: create)
+                .id(address)
+        }
     }
 
     // 仅当前台真实窗口可读时确认。抽屉预取、过期缓存或切换途中均不消费提醒。

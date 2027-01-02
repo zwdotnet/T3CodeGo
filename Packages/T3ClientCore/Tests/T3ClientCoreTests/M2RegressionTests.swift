@@ -75,6 +75,26 @@ final class M2RegressionTests: XCTestCase {
         XCTAssertEqual(changed.rows.count, 10)
     }
 
+    func testHistoricalMirrorWaitsForItsPageAcrossIntermediateCursors() throws {
+        var timeline = ThreadTimeline(snapshot: try history.snapshot(91...100))
+        let message: Object = ["threadId": "t", "id": "m2", "runId": NSNull(), "role": "assistant",
+                               "text": "live", "streaming": true]
+        let mirror = try XCTUnwrap(history.row(2)["item"] as? Object)
+        try timeline.apply(.event(710, timeline.threadId, .message(history.decode(message))))
+        try timeline.apply(.event(711, timeline.threadId, .item(history.decode(mirror))))
+        for range in [51...90, 11...50, 1...10] {
+            XCTAssertEqual(timeline.historyCursor, "before-\(range.upperBound + 1)")
+            XCTAssertFalse(timeline.rows.contains { $0.messageId?.rawValue == "m2" })
+            try history.prepend(range, to: &timeline)
+        }
+        XCTAssertEqual(timeline.rows.map(\.id), (1...100).map { "1:ti\($0)" })
+        XCTAssertEqual(timeline.rows[1].text, "live")
+        XCTAssertEqual(timeline.sequence, 711)
+        XCTAssertNil(timeline.historyCursor)
+        let restored = ThreadTimeline(snapshot: try history.snapshot(91...100, sequence: 711), restoring: timeline.slice(limit: 200))
+        XCTAssertEqual(restored.rows, timeline.rows)
+    }
+
     func testDelayedPagePlacesRunlessMessageAtItsActualPositionAndKeepsLiveText() throws {
         var timeline = ThreadTimeline(snapshot: try history.snapshot(3...4))
         let request = try XCTUnwrap(timeline.nextPage)

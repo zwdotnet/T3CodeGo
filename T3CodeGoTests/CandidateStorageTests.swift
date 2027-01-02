@@ -1,6 +1,7 @@
 import AgentAppCore
 import Foundation
 import SQLite3
+import UIKit
 import XCTest
 @testable import T3ClientCore
 
@@ -142,8 +143,13 @@ final class CandidateStorageTests: XCTestCase {
             try await reopened.commitLaunch(command, in: a, draft: draft)
             XCTFail("不能重复消费首条消息")
         } catch T3Error.storage {}
+        let another = try await reopened.setAsideLaunch(command, in: a, profile: profile)
+        let old = try await db.load(a)
+        XCTAssertEqual(old.launch, command)
+        XCTAssertNotEqual(another.threadId, command.threadId)
         try await reopened.finishLaunch(command, in: a)
         let next = try await reopened.newThreadScope(profile: profile, project: project)
+        XCTAssertEqual(next, another)
         XCTAssertNotEqual(next, a)
 
         try await reopened.save(draft, in: b)
@@ -160,6 +166,86 @@ final class CandidateStorageTests: XCTestCase {
     private func listing() throws -> ThreadListing {
         try history.decode(["id": "t", "projectId": "p", "title": "Fixture", "status": "idle",
                             "updatedAt": "2026-12-29T00:00:00Z"])
+    }
+
+    @MainActor
+    func testLaunchRestoresOnlyPresendFailuresAndReusesUncertainIdentity() async throws {
+        let profile = ConnectionProfile(id: connection, baseURL: try XCTUnwrap(URL(string: "https://desktop.example")),
+                                        environmentId: "test", label: "Fixture", serverVersion: "test", requestedAccess: .interactive)
+        let storage = DeliveryStore(file: directory.appendingPathComponent("delivery.sqlite3"))
+        let store = ComposerStore(storage: storage)
+        let project = try XCTUnwrap(ProjectID("p"))
+        let scope = try await storage.newThreadScope(profile: profile, project: project)
+        let model = ThreadListing.Model(instanceId: "test", model: "fixture")
+        store.select(scope)
+        _ = try await store.localRecords()
+        let file = MessageDispatch.Attachment(type: .image, id: "fixture", name: "demo.png", mimeType: "image/png", sizeBytes: 5)
+        store.edit("fixture", in: scope)
+        store.attach(file, in: scope)
+        let invalid = await store.launch(project: project, model: model, runtime: .approvalRequired, interaction: .plan) { _, _ in
+            throw T3Error.attachmentLimit
+        }
+        XCTAssertFalse(invalid)
+        XCTAssertNil(store.pendingLaunch)
+        XCTAssertEqual(store.draft.attachments, [file])
+        store.removeAttachment(file.id, in: scope)
+        let unconfirmed = await store.launch(project: project, model: model, runtime: .approvalRequired, interaction: .plan) { _, _ in
+            throw T3Error.launchUnconfirmed
+        }
+        XCTAssertFalse(unconfirmed)
+        let original = try XCTUnwrap(store.pendingLaunch)
+        let reopened = ComposerStore(storage: storage)
+        reopened.select(scope)
+        _ = try await reopened.localRecords()
+        XCTAssertEqual(reopened.pendingLaunch, original)
+        let retry = await reopened.launch(project: project, model: model, runtime: .approvalRequired, interaction: .plan) { command, _ in
+            XCTAssertEqual(command, original)
+            throw T3Error.attachmentUnsupported
+        }
+        XCTAssertFalse(retry)
+        XCTAssertEqual(reopened.pendingLaunch, original)
+        let confirmed = await reopened.launch(project: project, model: model, runtime: .approvalRequired, interaction: .plan) { command, _ in
+            XCTAssertEqual(command, original)
+        }
+        XCTAssertTrue(confirmed)
+        let saved = try await storage.load(scope)
+        XCTAssertNil(saved.launch)
+    }
+
+    func testRevocationBlocksRolledBackDeletionAndLateImageWrites() async throws {
+        let db = try CacheStartup.open(at: cacheFile)
+        let cache = ReadingCache(database: db, directory: directory)
+        let thread = try listing()
+        let other = UUID()
+        let window = ReadingWindow(snapshot: try history.snapshot(41...50), position: .bottom)
+        for id in [connection, other] { try await cache.save(window, for: id) }
+        let sql = try LocalSQLite(file: cacheFile)
+        try sql.query("CREATE TRIGGER block_purge BEFORE DELETE ON cached_messages BEGIN SELECT RAISE(ABORT,'test'); END")
+        do { try await cache.discard(for: connection); XCTFail("应报告回滚") } catch T3Error.storage {}
+        let reopened = ReadingCache(database: db, directory: directory)
+        let hidden = await reopened.window(for: thread, connection: connection)
+        let available = await reopened.window(for: thread, connection: other)
+        XCTAssertNil(hidden)
+        XCTAssertEqual(available?.rows, window.rows)
+        try sql.query("DROP TRIGGER block_purge")
+        try await reopened.retryDiscard(for: connection)
+        XCTAssertNil(db.lastOpenedSessionIdSync(serverId: connection.uuidString))
+        let images = DiskImageCache(directoryURL: directory.appendingPathComponent("test-images"))
+        let old = DiskImageCache.cacheKey(for: "sample", namespace: connection)
+        let kept = DiskImageCache.cacheKey(for: "sample", namespace: other)
+        let thumbnail = UIImage()
+        for key in [old, kept] {
+            images.storeData(Data([1]), forKey: key)
+            images.storeInMemory(thumbnail, forKey: key, maxPixelSize: 320)
+        }
+        XCTAssertTrue(images.invalidateSync(namespace: connection))
+        images.storeData(Data([2]), forKey: old)
+        images.storeInMemory(thumbnail, forKey: old, maxPixelSize: 320)
+        images.flushSync()
+        XCTAssertNil(images.cachedImage(forKey: old, maxPixelSize: 320))
+        XCTAssertTrue(images.cachedImage(forKey: kept, maxPixelSize: 320) === thumbnail)
+        XCTAssertFalse(images.hasDiskEntry(forKey: old))
+        XCTAssertTrue(images.hasDiskEntry(forKey: kept))
     }
 
     func testPreviousCacheReopensAtCompleteBoundaryAndContinuesToFirstMessage() async throws {
@@ -190,6 +276,32 @@ final class CandidateStorageTests: XCTestCase {
         XCTAssertEqual(timeline.sequence, 700)
         XCTAssertNil(timeline.nextPage)
         print("M5_HISTORY disk=\(window.rows.count) range=51...220 anchor=1:ti80 cursor=before-51 count=\(ids.count) unique=\(Set(ids).count) sequence=\(timeline.sequence)")
+    }
+
+    func testNewSnapshotSeeksAnchorBeforeReplacingOfflineWindow() async throws {
+        let cache = ReadingCache(database: try CacheStartup.open(at: cacheFile))
+        let anchor = ReadingPosition(pinned: false, anchor: "1:ti80")
+        let prior = ReadingWindow(snapshot: try history.snapshot(51...220), position: anchor)
+        try await cache.save(prior, for: connection)
+        var fresh = ThreadTimeline(snapshot: try history.snapshot(212...221, sequence: 701), restoring: prior.restorationSlice)
+        for first in [172, 132, 92, 52] {
+            XCTAssertTrue(prior.needsAnchor(in: fresh))
+            XCTAssertEqual(fresh.historyCursor, "before-\(first + 40)")
+            try history.prepend(first...(first + 39), to: &fresh)
+        }
+        let thread = try listing()
+        let interrupted = await cache.window(for: thread, connection: connection)
+        XCTAssertEqual(interrupted?.position, anchor)
+        XCTAssertEqual(interrupted?.slice.sequence, 700)
+        XCTAssertFalse(prior.needsAnchor(in: fresh))
+        try await cache.save(ReadingWindow(timeline: fresh, position: prior.position), for: connection)
+        let restored = await cache.window(for: thread, connection: connection)
+        XCTAssertEqual(restored?.position, anchor)
+        XCTAssertEqual(restored?.slice.sequence, 701)
+        var deleted = ThreadTimeline(snapshot: try history.snapshot(2...10, sequence: 702))
+        try history.prepend(1...1, to: &deleted)
+        XCTAssertFalse(prior.needsAnchor(in: deleted))
+        XCTAssertEqual(ReadingWindow(timeline: deleted, position: prior.position).position, .bottom)
     }
 
     func testReadingStateAndDeferredCommitFailuresPreserveOriginalSlice() async throws {

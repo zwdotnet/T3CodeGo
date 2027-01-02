@@ -44,8 +44,10 @@ struct ThreadOptionsView: View {
     private var runtime: String? { project == nil ? workspace.thread?.runtimeMode : options.runtime.rawValue }
     private var interaction: String? { project == nil ? workspace.thread?.interactionMode : options.interaction.rawValue }
     private var writable: Bool {
-        workspace.canCreateThread && workspace.active?.id == scope.connectionId &&
-            (project != nil || workspace.composer.scope == scope && workspace.composer.availability != .archived)
+        guard workspace.canCreateThread, workspace.active?.id == scope.connectionId else { return false }
+        if project != nil { return true }
+        return workspace.thread?.isSubagent == false && workspace.composer.scope == scope &&
+            workspace.composer.availability != .archived
     }
 
     var body: some View {

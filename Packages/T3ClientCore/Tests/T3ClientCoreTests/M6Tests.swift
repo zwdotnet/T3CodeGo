@@ -101,6 +101,11 @@ final class M6Tests: XCTestCase {
         XCTAssertEqual(id, command.commandId)
         XCTAssertEqual(value.projection.thread.projectId, command.projectId)
         XCTAssertEqual(value.threadId, command.threadId)
+        let failure = Data(#"{"_tag":"Exit","requestId":1,"exit":{"_tag":"Failure","cause":[]}}"#.utf8)
+        guard case .receipt(let uncertain, .failure(.launchUnconfirmed)) = try routes.decode(failure) else {
+            return XCTFail("提交后的投影读取错误必须保留原命令")
+        }
+        XCTAssertEqual(uncertain, command.commandId)
     }
 
     func testAttachmentLimitsExpiryAndSameOriginPath() throws {

@@ -104,6 +104,57 @@ final class InteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testQuestionUploadIsSharedAndCannotSubmitWithoutCurrentFiles() async throws {
+        let fixture = try await DeliveryFixture()
+        defer { fixture.cleanUp() }
+        let channel = try InteractionProbe()
+        let store = InteractionStore()
+        store.select(fixture.scope)
+        channel.publish(to: store, fixture: fixture)
+        let request = try XCTUnwrap(store.requests.first)
+        let question = try XCTUnwrap(request.questions.first)
+        var draft = QuestionDraft(for: question)
+        draft.write("answer", in: question)
+        var reply = store.reply(to: request)
+        reply.answers[question.id] = draft
+        store.updateReply(reply)
+        let stale = try XCTUnwrap(request.answer(reply.answers))
+        let inline = try XCTUnwrap(store.transfer(for: request, question: question.id))
+        inline.beginLoading(1, selection: inline.selection)
+        let panel = try XCTUnwrap(store.transfer(for: request, question: question.id))
+        XCTAssertTrue(inline === panel)
+        store.submit(stale, in: fixture.scope)
+        XCTAssertTrue(store.local.attempts.isEmpty)
+        let file = MessageDispatch.Attachment(type: .image, id: "question-file", name: "sample.png", mimeType: "image/png", sizeBytes: 64)
+        let failed = expectation(description: "内联上传失败")
+        let received = expectation(description: "面板重试接收同一文件")
+        let failure = inline.$error.compactMap { $0 }.first().sink { _ in failed.fulfill() }
+        defer { failure.cancel() }
+        inline.start([.file(fixture.file)], existing: [], upload: { _, _ in throw T3Error.network },
+                     received: { _ in XCTFail("失败时不能提交文件") })
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(panel.pending.count, 1)
+        store.submit(stale, in: fixture.scope)
+        XCTAssertTrue(store.local.attempts.isEmpty)
+        panel.start(panel.pending, existing: [], upload: { _, _ in file }) { uploaded in
+            store.attach(uploaded, to: request, question: question.id, in: fixture.scope, from: panel)
+            received.fulfill()
+        }
+        await fulfillment(of: [received], timeout: 2)
+        XCTAssertFalse(store.awaitingFiles(request.id))
+        store.submit(stale, in: fixture.scope)
+        XCTAssertTrue(store.local.attempts.isEmpty)
+        let current = store.reply(to: request)
+        XCTAssertEqual(current.attachments[question.id], [file])
+        let complete = try XCTUnwrap(request.answer(current.answers, attachments: current.attachments))
+        store.submit(complete, in: fixture.scope)
+        XCTAssertEqual(store.local.attempts[complete.target]?.command, complete)
+        store.select(fixture.address(environment: "other"))
+        store.attach(file, to: request, question: question.id, in: fixture.scope, from: inline)
+        XCTAssertTrue(store.local.replies.isEmpty)
+    }
+
+    @MainActor
     func testLostReplyRequiresCheckAndReusesOneCommandUntilResolved() async throws {
         let fixture = try await DeliveryFixture()
         defer { fixture.cleanUp() }

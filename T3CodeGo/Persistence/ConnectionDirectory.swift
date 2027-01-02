@@ -44,6 +44,11 @@ actor ConnectionStorage {
     }
 
     func restore() throws -> ConnectionDirectory {
+        // 旧版图片文件名仅有摘要，无法从中归属连接。仅迁移时淘汰这些可重建的旧图。
+        let migrated = "images.namespaced.v1"
+        if !UserDefaults.standard.bool(forKey: migrated), DiskImageCache.shared.removeUnscopedFilesSync() {
+            UserDefaults.standard.set(true, forKey: migrated)
+        }
         guard FileManager.default.fileExists(atPath: file.path) else { return ConnectionDirectory() }
         guard let data = try? Data(contentsOf: file),
               let directory = try? JSONDecoder().decode(ConnectionDirectory.self, from: data) else { throw T3Error.storage }
@@ -114,11 +119,16 @@ actor ConnectionStorage {
         updated.retired = directory.retired.filter { id in
             let server = id.uuidString
             UserDefaults.standard.removeObject(forKey: "review.origins." + server)
-            database.deleteServer(serverId: server)
-            let cached = database.loadSessionsSync(CachedWorkspace.self, serverId: server, archived: false)
+            UserDefaults.standard.removeObject(forKey: "files.allowed." + server)
+            let imagesRemoved = DiskImageCache.shared.invalidateSync(namespace: id)
+            let rowsRemoved = database.deleteServerSync(serverId: server)
             do {
                 try vault.remove(for: id)
-                return !cached.isEmpty || database.lastOpenedSessionIdSync(serverId: server) != nil
+                guard imagesRemoved && rowsRemoved else { return true }
+                UserDefaults.standard.removeObject(forKey: "cache.revoked." + server)
+                let marker = file.deletingLastPathComponent().appendingPathComponent("purge-" + server)
+                if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
+                return false
             } catch { return true }
         }
         // 若目录更新失败，下次启动可安全重复定点清理。

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import XCTest
 @testable import T3ClientCore
 
@@ -130,6 +133,64 @@ final class M5Tests: XCTestCase {
         guard case .exit(.shell, .readDenied) = try reading.decode(revoked) else { return XCTFail("应终止读取") }
     }
 
+    @MainActor
+    func testToolDenialsPropagateByScopeToLiveWorkspace() async throws {
+        for source in [TerminalList.method, SubscribePreviews.method, PreviewList.method, "terminal-only"] {
+            let host = ToolHost()
+            await host.base.base.set(.device)
+            let vault = TestVault()
+            let service = T3Service(transport: host, proofs: TestProofs(), now: { Date(timeIntervalSince1970: 100) })
+            let link = try PairingLink("https://desktop.example/office/pair#token=" + UUID().uuidString)
+            let auth = try await service.authorize(service.inspect(link), access: .interactive, tools: .init(terminal: .read))
+            try auth.persist(in: vault)
+            let session = EnvironmentSession(profile: auth.profile, vault: vault, service: service)
+            let shell = try await session.shell().snapshot
+            let listing = try XCTUnwrap(shell.threads.first)
+            let timeline = ThreadTimeline(snapshot: try await session.thread(listing).snapshot)
+            let target = ReviewTarget(profile: auth.profile, windowID: timeline.windowID, project: shell.projects[0], thread: listing)
+            let local = source == "terminal-only"
+            let denied = local ? "terminal:read" : "orchestration:read"
+            let failure = Data(#"""
+            {"_tag":"Exit","exit":{"_tag":"Failure","cause":[{"error":{"_tag":"EnvironmentAuthorizationError",
+            "requiredPermission":"\#(denied)"}}]}}
+            """#.utf8)
+            let socket = DenialSocket(denial: failure, method: local ? TerminalList.method : source)
+            let live = LiveWorkspace(session: session, shell: shell, timeline: timeline) { _ in socket }
+            let ready = expectation(description: "工具可读")
+            let done = expectation(description: source)
+            let listener = Task {
+                do {
+                    try await live.run { update in
+                        guard update.phase == .synchronized else { return }
+                        if update.access?.canReadTerminal == true { ready.fulfill() }
+                        else if local {
+                            XCTAssertEqual(update.access?.canOperate, true)
+                            done.fulfill()
+                        }
+                    }
+                } catch is CancellationError {} catch {
+                    XCTAssertFalse(local)
+                    XCTAssertEqual(error as? T3Error, source == PreviewList.method ? .sessionRevoked : .readDenied)
+                    done.fulfill()
+                }
+            }
+            defer { listener.cancel() }
+            await fulfillment(of: [ready], timeout: 3)
+            if local || source == TerminalList.method {
+                let output = try await live.terminals(target, preferred: nil)
+                await fulfillment(of: [done], timeout: 3)
+                withExtendedLifetime(output) {}
+            } else {
+                let tab = PreviewTab(id: "tab", origin: "http://localhost:3000", failed: false, target: target)
+                do {
+                    try await live.streamPreview(tab, connect: { _ in throw T3Error.invalidResponse }, receive: { _ in false })
+                    XCTFail("拒绝时应终止预览")
+                } catch {}
+                await fulfillment(of: [done], timeout: 3)
+            }
+        }
+    }
+
     func testRejectedWriteStaysReadOnlyAcrossShellReplacement() async throws {
         let response = try XCTUnwrap(object("current-v2")["denied"] as? Object)
         let socket = DenialSocket(denial: try JSONSerialization.data(withJSONObject: response))
@@ -172,24 +233,55 @@ final class M5Tests: XCTestCase {
     }
 }
 
-/// 两条订阅同步后，拒绝唯一的写命令，紧接着要求重新读取 shell。
+private struct ToolHost: HTTPTransport {
+    let base = InteractionHost()
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try XCTUnwrap(request.url)
+        if url.path.hasSuffix("/websocket-ticket/media") {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil))
+            return (Data(#"{"credentialFailureReason":"session_revoked"}"#.utf8), response)
+        }
+        let result = try await base.send(request)
+        var body = try XCTUnwrap(JSONSerialization.jsonObject(with: result.0) as? [String: Any])
+        if url.path.hasSuffix("/environment") { body["capabilities"] = ["serverBrowser": true] }
+        if body["authenticated"] as? Bool == true {
+            body["permissions"] = ["orchestration:read", "orchestration:operate", "terminal:read"]
+        }
+        return (try JSONSerialization.data(withJSONObject: body), result.1)
+    }
+}
+
 private struct DenialSocket: RPCSocket {
     let denial: Data
+    let method: String
     private let incoming = AsyncStream<Data>.makeStream()
 
-    init(denial: Data) { self.denial = denial }
+    init(denial: Data, method: String = MessageDispatch.method) {
+        self.denial = denial
+        self.method = method
+    }
 
     func send(_ data: Data) async throws {
         let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         guard frame["_tag"] as? String == "Request" else { return }
         let id = try XCTUnwrap(frame["id"] as? String)
-        if frame["tag"] as? String == MessageDispatch.method {
+        let tag = frame["tag"] as? String
+        if tag == PreviewList.method {
+            let value = #"""
+            {"_tag":"Exit","requestId":"\#(id)","exit":{"_tag":"Success","value":{"serverEpoch":"one","revision":1,
+             "sessions":[{"threadId":"t1","tabId":"tab","runtime":"server","navStatus":{"_tag":"Success","url":"http://localhost:3000/"}}]}}}
+            """#
+            incoming.continuation.yield(Data(value.utf8))
+        } else if tag == method {
             XCTAssertEqual(id, "3", "降权后仍发送了第二条命令")
             var error = try XCTUnwrap(JSONSerialization.jsonObject(with: denial) as? [String: Any])
             error["requestId"] = id
             incoming.continuation.yield(try JSONSerialization.data(withJSONObject: error))
-            incoming.continuation.yield(Data(#"{"_tag":"Chunk","requestId":"1","values":[{"kind":"snapshot-required"}]}"#.utf8))
-        } else {
+            if method == MessageDispatch.method {
+                incoming.continuation.yield(Data(#"{"_tag":"Chunk","requestId":"1","values":[{"kind":"snapshot-required"}]}"#.utf8))
+            }
+        } else if tag != SubscribePreviews.method {
             var values: [[String: Any]] = [["kind": "synchronized"]]
             if id == "4" { values.insert(["kind": "cursor", "sequence": 89], at: 0) }
             let reply: [String: Any] = ["_tag": "Chunk", "requestId": id, "values": values]

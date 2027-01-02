@@ -28,6 +28,7 @@ public struct AuthenticatedRemoteImageView: View {
     public let theme: AppTheme
     public var isInlineCard: Bool
     public var cacheScope: String
+    public let cacheNamespace: UUID?
     public let loadData: (String) async throws -> Data
     public let onPreview: (UIImage) -> Void
 
@@ -41,6 +42,7 @@ public struct AuthenticatedRemoteImageView: View {
         theme: AppTheme,
         isInlineCard: Bool = false,
         cacheScope: String = "",
+        cacheNamespace: UUID? = nil,
         loadData: @escaping (String) async throws -> Data,
         onPreview: @escaping (UIImage) -> Void
     ) {
@@ -48,6 +50,7 @@ public struct AuthenticatedRemoteImageView: View {
         self.theme = theme
         self.isInlineCard = isInlineCard
         self.cacheScope = cacheScope
+        self.cacheNamespace = cacheNamespace
         self.loadData = loadData
         self.onPreview = onPreview
     }
@@ -65,7 +68,7 @@ public struct AuthenticatedRemoteImageView: View {
             if let uiImg = image {
                 Button {
                     Haptic.light()
-                    let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier)
+                    let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier, namespace: cacheNamespace)
                     Task {
                         let full = await DiskImageCache.shared.loadImage(forKey: diskKey, maxPixelSize: nil)
                         onPreview(full ?? uiImg)
@@ -143,7 +146,7 @@ public struct AuthenticatedRemoteImageView: View {
 
     @MainActor
     private func loadIfNeeded() async {
-        let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier)
+        let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier, namespace: cacheNamespace)
         let targetPx = thumbnailMaxPixels
 
         if let memHit = DiskImageCache.shared.cachedImage(forKey: diskKey, maxPixelSize: targetPx) {

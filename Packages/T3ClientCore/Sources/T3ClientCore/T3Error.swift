@@ -7,6 +7,7 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
     case pairingConsumed, pairingExpired, exchangeUncertain, unsupportedAuth
     case sessionExpired, sessionRevoked, sessionChanged, proofRejected, readDenied
     case keychain, storage, threadMismatch, threadUnavailable
+    case invalidThreadLink, otherThreadEnvironment
     case historyBoundary, liveProtocol, ticketExpired
     case operateDenied, commandRejected, threadBusy, runChanged
     case queueChanged, requestChanged, interactionPending, interactionUnknown
@@ -43,6 +44,8 @@ public enum T3Error: LocalizedError, Equatable, Sendable {
         case .storage: return "本机数据保存失败，请检查可用空间。"
         case .threadMismatch: return "返回的线程与当前选择不一致，请刷新项目。"
         case .threadUnavailable: return "线程已移除或无法访问，请刷新项目。"
+        case .invalidThreadLink: return "会话链接无效，请核对链接是否完整。"
+        case .otherThreadEnvironment: return "这个会话属于其他电脑环境，请在对应的连接中查看。"
         case .historyBoundary: return "历史分页边界已失效，请刷新线程后重新加载。"
         case .liveProtocol: return "实时数据格式与当前版本不兼容，请刷新或检查电脑版本。"
         case .ticketExpired: return "实时连接票据已过期，正在重新连接。"

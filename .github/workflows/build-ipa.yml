@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       candidate_case:
-        description: 候选定点复验，可选 attention（会话用例、阶段回复与关注）、attention-ui（打包、多图预览与队列）、media（文件、图集与排序）、chat（会话与图片）、chat-ui（打包与会话界面）、layout（仅消息布局与定位）、build、storage、ui、panels 或单个方法名
+        description: 候选定点复验，可选 fixes（四批修复与子会话跳转）、attention、attention-ui、media、chat、chat-ui、layout、build、storage、ui、panels 或单个方法名
         type: string
         default: ''
   pull_request:
@@ -93,23 +93,31 @@ jobs:
           INTERACTION_ONLY: ${{ inputs.interaction_only }}
           CANDIDATE_ONLY: ${{ inputs.candidate_only }}
           CANDIDATE_CASE: ${{ inputs.candidate_case }}
-        run: bash scripts/ci-macos.sh "${{ matrix.lane }}"
+        run: |
+          mkdir -p build/evidence
+          bash scripts/ci-macos.sh "${{ matrix.lane }}" > build/evidence/runner.log 2>&1
+
+      - name: Check logs and stage verified artifacts
+        if: always()
+        id: archive
+        shell: bash
+        run: python3 scripts/verify-candidate.py "${{ matrix.lane }}" --archive "$GITHUB_OUTPUT"
 
       - name: Save build and test evidence
-        if: always()
+        if: always() && steps.archive.outputs.folder != ''
         uses: actions/upload-artifact@v4
         with:
           name: T3CodeGo-${{ matrix.lane }}-evidence
-          path: build/evidence/
+          path: ${{ steps.archive.outputs.folder }}/evidence/
           if-no-files-found: error
           retention-days: 14
 
       - name: Save named candidate screenshots
-        if: always() && inputs.candidate_only && matrix.lane != 'device'
+        if: always() && steps.archive.outcome == 'success' && steps.archive.outputs.folder != '' && inputs.candidate_only && matrix.lane != 'device'
         uses: actions/upload-artifact@v4
         with:
           name: T3CodeGo-${{ matrix.lane }}-screenshots
-          path: build/screenshots/*.png
+          path: ${{ steps.archive.outputs.folder }}/screenshots/*.png
           if-no-files-found: ignore
           retention-days: 30
 

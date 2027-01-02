@@ -17,6 +17,9 @@ public final class DiskImageCache {
     private let cacheDirectoryURL: URL
     private var memoryWarningObserver: NSObjectProtocol?
     private var pendingPruneScheduled: Bool = false
+    private let namespaceLock = NSLock()
+    private var revoked = Set<String>()
+    private let memoryKeys = NSHashTable<NSString>.weakObjects()
 
     private let memoryCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -53,9 +56,51 @@ public final class DiskImageCache {
 
     // MARK: - Key Hashing
 
-    public static func cacheKey(for identifier: String) -> String {
+    public static func cacheKey(for identifier: String, namespace: UUID? = nil) -> String {
         let digest = SHA256.hash(data: Data(identifier.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let prefix = namespace.map { $0.uuidString + "_" } ?? ""
+        return prefix + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func namespace(of key: String) -> String {
+        String(key.prefix { $0 != "_" })
+    }
+
+    private func accepts(_ key: String) -> Bool {
+        namespaceLock.lock()
+        defer { namespaceLock.unlock() }
+        return !revoked.contains(namespace(of: key))
+    }
+
+    /// Retired namespaces never accept delayed thumbnail or disk writes in this process.
+    public func invalidateSync(namespace: UUID) -> Bool {
+        let prefix = namespace.uuidString
+        namespaceLock.lock()
+        revoked.insert(prefix)
+        for key in memoryKeys.allObjects where key.hasPrefix(prefix + "_") {
+            memoryCache.removeObject(forKey: key)
+            memoryKeys.remove(key)
+        }
+        namespaceLock.unlock()
+        return removeFiles { $0.hasPrefix(prefix + "_") }
+    }
+
+    public func removeUnscopedFilesSync() -> Bool {
+        removeFiles { !$0.contains("_") }
+    }
+
+    private func removeFiles(matching predicate: (String) -> Bool) -> Bool {
+        ioQueue.sync {
+            do {
+                let files = try fileManager.contentsOfDirectory(at: cacheDirectoryURL, includingPropertiesForKeys: nil)
+                for url in files where url.pathExtension == "img" && predicate(url.lastPathComponent) {
+                    try fileManager.removeItem(at: url)
+                }
+                return true
+            } catch {
+                return (error as? CocoaError)?.code == .fileReadNoSuchFile
+            }
+        }
     }
 
     public static func cacheKey(for data: Data) -> String {
@@ -123,15 +168,18 @@ public final class DiskImageCache {
     // MARK: - Memory Cache Access
 
     public func cachedImage(forKey key: String, maxPixelSize: CGFloat? = nil) -> UIImage? {
-        memoryCache.object(forKey: Self.memoryKey(forKey: key, maxPixelSize: maxPixelSize))
+        guard accepts(key) else { return nil }
+        return memoryCache.object(forKey: Self.memoryKey(forKey: key, maxPixelSize: maxPixelSize))
     }
 
     public func storeInMemory(_ image: UIImage, forKey key: String, maxPixelSize: CGFloat? = nil) {
-        memoryCache.setObject(
-            image,
-            forKey: Self.memoryKey(forKey: key, maxPixelSize: maxPixelSize),
-            cost: Self.imageCost(image)
-        )
+        namespaceLock.lock()
+        defer { namespaceLock.unlock() }
+        guard !revoked.contains(namespace(of: key)) else { return }
+        let entry = Self.memoryKey(forKey: key, maxPixelSize: maxPixelSize)
+        let storedKey = memoryKeys.member(entry) ?? entry
+        memoryKeys.add(storedKey)
+        memoryCache.setObject(image, forKey: storedKey, cost: Self.imageCost(image))
     }
 
     public func clearMemory() {
@@ -147,6 +195,7 @@ public final class DiskImageCache {
         let key = overrideKey ?? Self.cacheKey(for: data)
         let url = fileURL(forKey: key)
         ioQueue.sync {
+            guard accepts(key) else { return }
             if !fileManager.fileExists(atPath: cacheDirectoryURL.path) {
                 try? fileManager.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)
             }
@@ -163,7 +212,7 @@ public final class DiskImageCache {
     public func storeData(_ data: Data, forKey key: String) {
         let url = fileURL(forKey: key)
         ioQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.accepts(key) else { return }
             if !self.fileManager.fileExists(atPath: self.cacheDirectoryURL.path) {
                 try? self.fileManager.createDirectory(at: self.cacheDirectoryURL, withIntermediateDirectories: true)
             }
@@ -193,6 +242,7 @@ public final class DiskImageCache {
     }
 
     public func loadImageSync(forKey key: String, maxPixelSize: CGFloat? = nil) -> UIImage? {
+        guard accepts(key) else { return nil }
         if let hit = cachedImage(forKey: key, maxPixelSize: maxPixelSize) {
             return hit
         }
@@ -212,7 +262,7 @@ public final class DiskImageCache {
                 try? self?.fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
             }
         }
-        return decoded
+        return accepts(key) ? decoded : nil
     }
 
     public func loadImage(forKey key: String, maxPixelSize: CGFloat? = nil) async -> UIImage? {

@@ -24,7 +24,17 @@ final class WorkspaceStore: ObservableObject {
             interactions.select(address)
         }
     }
-    @Published private(set) var access: SessionAccess?
+    @Published private(set) var access: SessionAccess? {
+        didSet {
+            if let active, let access {
+                UserDefaults.standard.set(access.canReadFiles, forKey: "files.allowed." + active.id.uuidString)
+            }
+        }
+    }
+    var fileAccessDenied: Bool {
+        guard let active else { return true }
+        return !(access?.canReadFiles ?? UserDefaults.standard.bool(forKey: "files.allowed." + active.id.uuidString))
+    }
     @Published private(set) var issue: T3Error?
     @Published private(set) var changingConnection = false
     @Published private(set) var loading = false
@@ -74,9 +84,9 @@ final class WorkspaceStore: ObservableObject {
         access?.canOperate == true && livePhase == .synchronized && !offline && !changingConnection && !suspended
     }
     var parentThread: ThreadListing? {
-        guard let active, let parent = thread?.parentID(in: active.environmentId),
-              let listing = workspace?.snapshot.thread(parent), !listing.isSubagent else { return nil }
-        return listing
+        guard let active, let thread, let parent = thread.parentID(in: active.environmentId),
+              parent != thread.id else { return nil }
+        return workspace?.snapshot.thread(parent)
     }
     var canLoadHistory: Bool { livePhase == .synchronized && !offline && !loadingHistory }
     var reviewTarget: ReviewTarget? {
@@ -136,7 +146,7 @@ final class WorkspaceStore: ObservableObject {
         self.delivery = delivery
         composer = ComposerStore(storage: delivery)
         connections = ConnectionStorage(vault: vault, database: database, directory: directory)
-        cache = ReadingCache(database: database)
+        cache = ReadingCache(database: database, directory: directory)
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -324,9 +334,33 @@ final class WorkspaceStore: ObservableObject {
         })
     }
 
+    func openThreadLink(_ url: URL, from origin: DeliveryScope) async throws {
+        try Task.checkCancellation()
+        guard let active, let window, let current = workspace, !changingConnection, !suspended,
+              origin == DeliveryScope(profile: active, threadId: window.threadId),
+              current.threadId == origin.threadId else { throw CancellationError() }
+        let link = try ThreadLink(url, environment: active.environmentId)
+        if let target = link.resolve(in: current.snapshot) {
+            open(target)
+            return
+        }
+
+        guard !offline, let live, livePhase == .synchronized else { throw T3Error.network }
+        let request = generation
+        let fresh = try await live.refreshShell(for: origin, windowID: window.windowID)
+        try check(request)
+        guard !suspended, !offline, self.window?.windowID == window.windowID, let latest = workspace,
+              latest.threadId == origin.threadId else { throw CancellationError() }
+        let snapshot = latest.snapshot.snapshotSequence > fresh.snapshotSequence ? latest.snapshot : fresh
+        guard let target = link.resolve(in: snapshot) else { throw T3Error.threadUnavailable }
+        workspace = CachedWorkspace(snapshot: snapshot, projectId: latest.projectId,
+                                    threadId: latest.threadId, previous: latest)
+        open(target)
+    }
+
     func open(_ listing: ThreadListing) {
         guard var selected = workspace, !changingConnection,
-              let current = selected.snapshot.thread(listing.id), !current.isSubagent,
+              let current = selected.snapshot.thread(listing.id),
               current.projectId == listing.projectId else { return }
         if window?.threadId == listing.id, !needsNewBoundary { return }
         if window?.threadId != listing.id { rememberWindow() }
@@ -470,6 +504,8 @@ final class WorkspaceStore: ObservableObject {
 
     private func read(using session: EnvironmentSession, id: UUID, request: UUID, refreshShell: Bool,
                       resetHistory: Bool) async throws {
+        try await cache.retryDiscard(for: id)
+        try check(request)
         if restoreSelection {
             let saved = await cache.workspace(for: id)
             try check(request)
@@ -520,14 +556,19 @@ final class WorkspaceStore: ObservableObject {
             let saved = resetHistory ? nil : window?.restorationSlice
             let projection = ThreadTimeline(snapshot: result.snapshot, restoring: saved)
             timeline = projection
-            let fresh = ReadingWindow(timeline: projection, position: window?.position ?? .bottom)
             access = networkWasDown ? nil : result.access
-            window = fresh
-            cachedWindow = networkWasDown
             offline = networkWasDown
-            do { try await cache.save(fresh, for: id) }
-            catch { if generation == request { saveFailed = true } }
-            try check(request)
+            if window?.needsAnchor(in: projection) == true {
+                // 订阅同步后再沿新游标定位。中途断网时仍有原来的完整窗口和阅读位置。
+                cachedWindow = true
+            } else {
+                let fresh = ReadingWindow(timeline: projection, position: window?.position ?? .bottom)
+                window = fresh
+                cachedWindow = networkWasDown
+                do { try await cache.save(fresh, for: id) }
+                catch { if generation == request { saveFailed = true } }
+                try check(request)
+            }
         }
         guard !networkWasDown else { return }
         let source = LiveWorkspace(session: session, shell: workspace.snapshot, timeline: timeline)
@@ -577,6 +618,28 @@ final class WorkspaceStore: ObservableObject {
                   update.shell.thread(timeline.threadId)?.projectId == timeline.projectId else { return }
         }
         let disconnected = networkWasDown || update.phase == .reconnecting
+        if let timeline = update.timeline, window?.needsAnchor(in: timeline) == true, let live {
+            if livePhase == .synchronized {
+                composer.disconnect(offline: disconnected)
+                interactions.disconnect()
+            }
+            livePhase = disconnected ? .reconnecting : .connecting
+            offline = disconnected
+            access = disconnected ? nil : update.access
+            cachedWindow = true
+            loading = !disconnected
+            guard !disconnected, update.phase == .synchronized, !update.loadingHistory else { return }
+            guard update.historyIssue == nil, let cursor = timeline.historyCursor else {
+                loading = false
+                issue = update.historyIssue ?? .historyBoundary
+                historyIssue = issue
+                return
+            }
+            // 每次只取一页，下一次发布时用最新窗口重新判断。离开线程后旧页由 LiveWorkspace 丢弃。
+            historyTask?.cancel()
+            historyTask = Task { await live.loadEarlier(windowID: timeline.windowID, cursor: cursor, automatic: true) }
+            return
+        }
         if loading { loading = false }
         let nextAccess = disconnected ? nil : update.access
         let usage = disconnected ? nil : update.timeline?.contextUsage(in: update.shell)
@@ -609,8 +672,9 @@ final class WorkspaceStore: ObservableObject {
             }
             if !disconnected, update.phase == .synchronized, let active, let live, let nextAccess {
                 let address = DeliveryScope(profile: active, threadId: timeline.threadId)
-                composer.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
-                interactions.update(timeline, in: address, shell: update.shell, canOperate: nextAccess.canOperate, channel: live)
+                let canOperate = nextAccess.canOperate && thread?.isProviderNativeSubagent == false
+                composer.update(timeline, in: address, shell: update.shell, canOperate: canOperate, channel: live)
+                interactions.update(timeline, in: address, shell: update.shell, canOperate: canOperate, channel: live)
                 handlePendingDecision()
             } else if phaseChanged || changedWindow {
                 composer.disconnect(offline: disconnected)
@@ -625,7 +689,7 @@ final class WorkspaceStore: ObservableObject {
         if let session, !disconnected, update.phase == .synchronized {
             WorkspaceNotifications.shared.update(from: previous.snapshot, to: update.shell, session: session,
                                                  inBackground: suspended, timeline: update.timeline,
-                                                 canOperate: nextAccess?.canOperate == true)
+                                                 canOperate: nextAccess?.canOperate == true, live: live)
             if suspended, !hasBackgroundWork {
                 finishBackground()
                 return
@@ -730,10 +794,11 @@ final class WorkspaceStore: ObservableObject {
             window = nil
             cachedWindow = false
             if [.sessionRevoked, .sessionChanged, .readDenied, .environmentChanged].contains(error) {
+                UserDefaults.standard.removeObject(forKey: "files.allowed." + id.uuidString)
                 let previous = checkpointWrite
-                checkpointWrite = Task { [cache] in
-                    await previous?.value
-                    await cache.discard(for: id)
+                checkpointWrite = Task { [weak self, cache] in
+                    do { try await cache.discard(for: id, after: previous) }
+                    catch { if self?.active?.id == id { self?.saveFailed = true } }
                 }
                 await checkpointWrite?.value
             }

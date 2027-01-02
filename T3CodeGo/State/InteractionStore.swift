@@ -52,6 +52,12 @@ final class InteractionStore: ObservableObject {
     @Published private(set) var connected = false
 
     private var saved: [DeliveryScope: LocalState] = [:]
+    private struct QuestionTransfer {
+        let files: AttachmentTransferStore
+        let observation: AnyCancellable
+    }
+    // 只持有当前授权和线程的上传。内联卡片与请求面板共用相同的队列及重试状态。
+    private var transfers: [String: [String: QuestionTransfer]] = [:]
     private var channel: (any InteractionCommands)?
     private var windowID: UUID?
     private var generation = UUID()
@@ -69,6 +75,7 @@ final class InteractionStore: ObservableObject {
     func select(_ next: DeliveryScope?) {
         guard next != scope else { return }
         disconnect()
+        for id in Array(transfers.keys) { clearTransfers(id) }
         if let scope { saved[scope] = local.targets.isEmpty ? nil : local }
         scope = next
         queue = []
@@ -121,7 +128,10 @@ final class InteractionStore: ObservableObject {
         let currentQueue = timeline.queuedMessages
         let currentRequests = timeline.pendingRequests
         if currentQueue != queue { queue = currentQueue }
-        if currentRequests != requests { requests = currentRequests }
+        if currentRequests != requests {
+            for request in requests where !currentRequests.contains(request) { clearTransfers(request.id) }
+            requests = currentRequests
+        }
         for target in known.union(local.targets) where timeline.containsInteraction(target) {
             switch target {
             case .request(let id):
@@ -197,6 +207,33 @@ final class InteractionStore: ObservableObject {
         local.replies[request.id] ?? Reply(original: request)
     }
 
+    func transfer(for request: PendingRequest, question: String) -> AttachmentTransferStore? {
+        guard requests.contains(request), request.questions.contains(where: { $0.id == question }) else { return nil }
+        if let existing = transfers[request.id]?[question] { return existing.files }
+        let files = AttachmentTransferStore()
+        let observation = files.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        transfers[request.id, default: [:]][question] = QuestionTransfer(files: files, observation: observation)
+        return files
+    }
+
+    func awaitingFiles(_ id: String) -> Bool {
+        transfers[id]?.values.contains { $0.files.blocked || $0.files.picker != nil || $0.files.error != nil } == true
+    }
+
+    private func clearTransfers(_ id: String) {
+        guard let previous = transfers.removeValue(forKey: id) else { return }
+        for entry in previous.values { entry.files.reset() }
+    }
+
+    func attach(_ item: MessageDispatch.Attachment, to request: PendingRequest, question: String,
+                in address: DeliveryScope, from transfer: AttachmentTransferStore) {
+        guard address == scope, transfers[request.id]?[question]?.files === transfer else { return }
+        var next = reply(to: request)
+        guard next.original == request else { return }
+        next.attachments[question, default: []].append(item)
+        updateReply(next)
+    }
+
     func updateReply(_ reply: Reply) {
         let request = reply.original
         guard requests.contains(request), local.attempts[.request(request.id)] == nil else { return }
@@ -205,6 +242,7 @@ final class InteractionStore: ObservableObject {
 
     func discardReply(_ id: String) {
         guard local.attempts[.request(id)] == nil else { return }
+        clearTransfers(id)
         local.replies[id] = nil
     }
 
@@ -245,6 +283,10 @@ final class InteractionStore: ObservableObject {
     private func send(_ command: InteractionCommand, in address: DeliveryScope) {
         let target = command.target
         guard scope == address, canOperate, !checking, tasks[target] == nil, let channel, let windowID else { return }
+        if case .request(let id) = target {
+            let files = local.replies[id]?.attachments.filter { !$0.value.isEmpty } ?? [:]
+            guard !awaitingFiles(id), (command.attachmentsByQuestionId ?? [:]) == files else { return }
+        }
         let token = generation
         notice = nil
         local.attempts[target] = Attempt(command: command, phase: .submitting)

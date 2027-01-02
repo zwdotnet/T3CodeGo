@@ -171,6 +171,21 @@ actor DeliveryStore {
         return stored
     }
 
+    /// 旧记录留在本机待核对列表。以 scope 对象作独立键，和项目的数组键不会冲突。
+    func setAsideLaunch(_ command: ThreadLaunch, in scope: DeliveryScope, profile: ConnectionProfile) throws -> DeliveryScope {
+        guard scope == DeliveryScope(profile: profile, threadId: command.threadId) else { throw T3Error.threadMismatch }
+        let db = try database()
+        let owner = try JSONEncoder().encode([profile.id.uuidString, profile.environmentId, command.projectId.rawValue])
+        let next = DeliveryScope(profile: profile, threadId: ThreadID(UUID().uuidString)!)
+        try db.transaction {
+            guard try load(scope).launch == command else { throw T3Error.storage }
+            try db.query("UPDATE launches SET owner = scope WHERE owner = ? AND scope = ?", [.blob(owner), .blob(try key(scope))])
+            guard db.changed else { throw T3Error.storage }
+            try db.query("INSERT INTO launches(owner, scope, payload) VALUES (?, ?, X'')", [.blob(owner), .blob(try key(next))])
+        }
+        return next
+    }
+
     func commitLaunch(_ command: ThreadLaunch, in scope: DeliveryScope, draft: MessageDraft) throws {
         guard command.threadId == scope.threadId, command.initialMessage.text == draft.text,
               command.initialMessage.attachments == draft.attachments, draft.hasContent else { throw T3Error.storage }

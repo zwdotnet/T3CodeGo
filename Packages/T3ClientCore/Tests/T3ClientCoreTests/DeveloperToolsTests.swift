@@ -153,6 +153,25 @@ final class DeveloperToolsTests: XCTestCase {
         XCTAssertNil(watch.process)
     }
 
+    func testFirstInteractiveSnapshotCannotInheritReplacedProcess() throws {
+        let (_, sink) = TerminalWatch.Updates.makeStream()
+        let watch = TerminalWatch(target: try target(profile()), preferred: nil, sink: sink)
+        let original = #"{"threadId":"t","terminalId":"one","label":"","cwd":"/repo","status":"running","pid":5,"worktreePath":"/tree"}"#
+        for replacement in [original.replacingOccurrences(of: "5", with: "6"),
+                            original.replacingOccurrences(of: "/repo", with: "/new"),
+                            original.replacingOccurrences(of: "/tree", with: "/new")] {
+            watch.items = [try decode(original)]
+            watch.select("one", interacting: true)
+            XCTAssertTrue(watch.selectionValid)
+            watch.items = [try decode(replacement)]
+            XCTAssertFalse(watch.selectionValid)
+            let body = replacement.dropLast() + #", "history":"", "sequence":1,"supportsConditionalWrites":true}"#
+            let event: TerminalEvent = try decode(#"{"type":"snapshot","snapshot":\#(body)}"#)
+            XCTAssertThrowsError(try watch.apply(event)) { XCTAssertEqual($0 as? T3Error, .terminalChanged) }
+            XCTAssertNil(watch.process)
+        }
+    }
+
     func testANSIChunksWideCharactersAndScrollbackBounds() throws {
         var screen = TerminalBuffer()
         screen.append("0%\r50%\r100%\u{1b}[")

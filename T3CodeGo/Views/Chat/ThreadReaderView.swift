@@ -50,8 +50,9 @@ struct ThreadReaderView: View {
     @State private var expandedGroups = Set<String>()
     @State private var previewImage: PreviewImagePayload?
     @State private var sheet: ChatModalSheet?
-    @State private var fileTask: Task<Void, Never>?
-    @State private var fileIssue: T3Error?
+    @State private var linkTask: Task<Void, Never>?
+    @State private var linkIssue: T3Error?
+    @State private var openingThread = false
     private let inset: CGFloat = 18
 
     private var sessionKey: String { connection.uuidString + "/" + window.threadId.rawValue }
@@ -59,7 +60,7 @@ struct ThreadReaderView: View {
     var body: some View {
         VStack(spacing: 0) {
             if window.rows.allSatisfy(\.isHiddenInChat) && (!window.hasMore || cached) && interactions.requests.isEmpty && interactions.queue.isEmpty && runningSince == nil {
-                Text(cached ? "暂无已缓存的消息" : "发送第一条消息，开始对话")
+                Text(cached ? "暂无已缓存的消息" : emptyMessage)
                     .foregroundColor(theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -110,23 +111,26 @@ struct ThreadReaderView: View {
             expandedGroups.removeAll()
             newMessages = false
             pinned = window.position.pinned
-            cancelDownload()
-            fileIssue = nil
+            cancelLink()
+            linkIssue = nil
             sheet = nil
             previewImage = nil
         }
         .overlay(alignment: .top) {
-            if fileTask != nil {
+            if linkTask != nil {
                 HStack(spacing: 12) {
                     ProgressView()
-                    Text("正在下载文件…")
-                    Button("取消") { cancelDownload() }
+                    Text(openingThread ? "正在查找会话…" : "正在下载文件…")
+                    Button("取消", action: cancelLink)
                 }
                 .font(.subheadline).padding(.horizontal, 16).padding(.vertical, 10)
                 .background(.regularMaterial, in: Capsule()).padding(.top, 8)
             }
         }
-        .onDisappear { cancelDownload() }
+        .onDisappear { cancelLink() }
+        .onChange(of: fileAccessDenied) { denied in
+            if denied { previewImage = nil }
+        }
         .fullScreenCover(item: $previewImage) { FullscreenImageViewer(payload: $0) }
         .sheet(item: $sheet) { selection in
             switch selection {
@@ -138,10 +142,15 @@ struct ThreadReaderView: View {
             case .file(let file): DownloadedFileSheet(file: file)
             }
         }
-        .alert("无法打开文件", isPresented: Binding(get: { fileIssue != nil }, set: { if !$0 { fileIssue = nil } })) {
-            if fileIssue == .fileReadDenied { Button("重新配对", action: pairAgain) }
-            Button("好", role: .cancel) { fileIssue = nil }
-        } message: { Text(fileIssue?.localizedDescription ?? "") }
+        .alert(openingThread ? "无法打开会话" : "无法打开文件",
+               isPresented: Binding(get: { linkIssue != nil }, set: { if !$0 { linkIssue = nil } })) {
+            if linkIssue == .fileReadDenied { Button("重新配对", action: pairAgain) }
+            Button("好", role: .cancel) { linkIssue = nil }
+        } message: { Text(linkIssue?.localizedDescription ?? "") }
+    }
+
+    private var emptyMessage: String {
+        workspace.thread?.isSubagent == true ? "子代理暂无消息" : "发送第一条消息，开始对话"
     }
 
     private var runningSince: Date? {
@@ -149,9 +158,9 @@ struct ThreadReaderView: View {
         return window.runStartedAt ?? feedback.awaitingRunSince ?? feedback.sendingSince
     }
 
-    private func cancelDownload() {
-        fileTask?.cancel()
-        fileTask = nil
+    private func cancelLink() {
+        linkTask?.cancel()
+        linkTask = nil
     }
 
     private func openLink(_ url: URL) {
@@ -159,30 +168,42 @@ struct ThreadReaderView: View {
             sheet = .browser(BrowserLaunchRequest(url: url))
             return
         }
-        openFile(url, saveOnly: false)
+        openResource(url, saveOnly: false)
     }
 
-    private func openFile(_ url: URL, saveOnly: Bool) {
-        guard fileTask == nil else { return }
+    private func openResource(_ url: URL, saveOnly: Bool) {
+        guard linkTask == nil else { return }
+        let isThread = url.scheme?.lowercased() == ThreadLink.scheme
+        openingThread = isThread
+        linkTask = Task {
+            defer { if !Task.isCancelled { linkTask = nil } }
+            do {
+                if isThread {
+                    try await workspace.openThreadLink(url, from: address)
+                } else {
+                    try await openFile(url, saveOnly: saveOnly)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { linkIssue = error as? T3Error ?? .network }
+            }
+        }
+    }
+
+    private func openFile(_ url: URL, saveOnly: Bool) async throws {
         let source: ChatFileSource
         if ChatFileSource.isWebFile(url) {
             source = .web(url)
         } else {
-            guard let path = MarkdownParser.threadFilePath(url) else { fileIssue = .fileUnavailable; return }
-            guard workspace.access?.canReadFiles != false else { fileIssue = .fileReadDenied; return }
+            guard let path = MarkdownParser.threadFilePath(url) else { throw T3Error.fileUnavailable }
+            guard !workspace.fileAccessDenied else { throw T3Error.fileReadDenied }
             source = .computer(path)
         }
-        fileTask = Task {
-            defer { if !Task.isCancelled { fileTask = nil } }
-            do {
-                let file = try await workspace.download(source, in: address)
-                defer { try? FileManager.default.removeItem(at: file) }
-                try Task.checkCancellation()
-                sheet = .file(try LocalPreview(file: file, name: source.name, saveOnly: saveOnly))
-            } catch {
-                if !Task.isCancelled { fileIssue = error as? T3Error ?? .network }
-            }
-        }
+        let file = try await workspace.download(source, in: address)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Task.checkCancellation()
+        sheet = .file(try LocalPreview(file: file, name: source.name, saveOnly: saveOnly))
     }
 
     private var initialAnchor: String? {
@@ -408,6 +429,7 @@ struct ThreadReaderView: View {
                             let item = images[index]
                             AuthenticatedRemoteImageView(
                                 urlString: item.reference, theme: theme, cacheScope: item.cacheScope,
+                                cacheNamespace: address.connectionId,
                                 loadData: { _ in try await item.load() },
                                 onPreview: { present($0, pages: images, index: index) }
                             )
@@ -427,12 +449,12 @@ struct ThreadReaderView: View {
         for step in steps {
             if let path = step.viewedImagePath {
                 guard !fileAccessDenied else { continue }
-                images.append(GalleryImage(reference: path, cacheScope: scope) { [workspace, address] in
+                images.append(GalleryImage(reference: path, cacheScope: scope, connection: address.connectionId) { [workspace, address] in
                     try await workspace.imageData(source: .file(path), in: address)
                 })
             } else if let item = step.outputImageItem {
                 for index in 0..<(step.outputImageCount ?? 0) {
-                    images.append(GalleryImage(reference: "tool:\(item.rawValue)/\(index)", cacheScope: scope) { [workspace, address] in
+                images.append(GalleryImage(reference: "tool:\(item.rawValue)/\(index)", cacheScope: scope, connection: address.connectionId) { [workspace, address] in
                         try await workspace.imageData(source: .toolOutput(item, index), in: address)
                     })
                 }
@@ -461,7 +483,8 @@ struct ThreadReaderView: View {
                         onPreviewImage: { image, blockID in
                             preview(image, selected: .markdown(blockID), files: row.attachments ?? [], markdown: row.text)
                         }, onOpenFullscreenTable: { sheet = .table($0) }, onOpenURL: openLink,
-                        onSaveFile: { openFile($0, saveOnly: true) }, onPairForFiles: fileAccessDenied ? pairAgain : nil
+                        onSaveFile: { openResource($0, saveOnly: true) }, onPairForFiles: fileAccessDenied ? pairAgain : nil,
+                        imageNamespace: address.connectionId
                     )
                     .equatable()
                     .environment(\.openURL, OpenURLAction { url in openLink(url); return .handled })
@@ -537,7 +560,8 @@ struct ThreadReaderView: View {
                 let reference = raw.hasPrefix("//") ? "https:" + raw : raw
                 if fileAccessDenied, case .file = try? ChatImageSource(reference) { continue }
                 if case .markdown(let id) = selected, id == blockID { index = pages.count }
-                pages.append(GalleryImage(reference: reference, cacheScope: address.chatLinkContext.cacheScope) { [workspace, address] in
+                pages.append(GalleryImage(reference: reference, cacheScope: address.chatLinkContext.cacheScope,
+                                          connection: address.connectionId) { [workspace, address] in
                     try await workspace.imageData(reference, in: address)
                 })
             }
@@ -546,7 +570,7 @@ struct ThreadReaderView: View {
     }
 
     private func present(_ image: UIImage, pages: [GalleryImage], index: Int) {
-        guard address == workspace.composer.scope else { return }
+        guard address == workspace.composer.scope, fileAccessDenied == workspace.fileAccessDenied else { return }
         previewImage = PreviewImagePayload(pages: pages, index: index, image: image)
     }
 }

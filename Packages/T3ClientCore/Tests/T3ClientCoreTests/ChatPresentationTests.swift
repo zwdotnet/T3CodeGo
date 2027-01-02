@@ -130,7 +130,7 @@ final class ChatPresentationTests: XCTestCase {
     }
 }
 
-private actor SwitchSocket: RPCSocket {
+actor SwitchSocket: RPCSocket {
     private let incoming = AsyncStream<Data>.makeStream()
     private(set) var shellCount = 0
     private var previous: String?
@@ -157,7 +157,11 @@ private actor SwitchSocket: RPCSocket {
             }
             let info = ["id": thread, "projectId": thread == "t1" ? "p1" : "p2", "title": "示例"]
             let projection: [String: Any] = ["thread": info, "messages": [], "visibleTurnItems": []]
-            values.append(["kind": "snapshot", "snapshotSequence": 7, "projection": projection])
+            values.append(["kind": "snapshot", "snapshotSequence": 6, "projection": projection])
+            let message: [String: Any] = ["id": "progress", "threadId": thread, "role": "assistant",
+                                          "text": "正在核对", "streaming": true]
+            values.append(["kind": "event", "sequence": 7,
+                           "event": ["type": "message.updated", "threadId": thread, "payload": message]])
             values.append(["kind": "unknown-event", "eventType": "sample", "sequence": 8])
         }
         values.append(["kind": "synchronized"])

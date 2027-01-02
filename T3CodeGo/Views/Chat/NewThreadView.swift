@@ -38,6 +38,7 @@ struct NewThreadView: View {
                     if let scope = composer.scope {
                         ConversationComposer(store: composer, workspace: workspace, address: scope, theme: theme,
                                              newProject: project, created: { dismiss() })
+                            .id(scope)
                     } else if failed {
                         Text("无法读取新对话草稿。")
                         Button("重试") { Task { await restore() } }

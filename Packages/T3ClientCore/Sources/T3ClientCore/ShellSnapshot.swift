@@ -26,6 +26,7 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
 
     public let lineage: Lineage?
     public let delegatedFrom: Delegation?
+    public let creationSource: String?
     public let id: ThreadID
     public let projectId: ProjectID
     public let title: String
@@ -50,6 +51,11 @@ public struct ThreadListing: Codable, Identifiable, Equatable, Sendable {
     /// 对齐 T3 的 isDelegatedAppThread。普通 fork 也有父线程，仍是用户会话。
     public var isSubagent: Bool {
         lineage?.relationshipToParent == "subagent" || delegatedFrom != nil
+    }
+
+    /// 提供方原生子代理只供阅读。T3 委派的会话可以按实际授权继续对话。
+    public var isProviderNativeSubagent: Bool {
+        lineage?.relationshipToParent == "subagent" && creationSource == "provider"
     }
 
     public var waitingForInput: Bool {
@@ -152,4 +158,35 @@ public struct ShellSnapshot: Codable, Equatable, Sendable {
 public struct RemoteShell: Sendable {
     public let snapshot: ShellSnapshot
     public let access: SessionAccess
+}
+
+/// 官方会话链接的 ID 本身可能含有 %3A，必须先按原文查找，再尝试一次解码。
+public struct ThreadLink: Sendable {
+    public static let scheme = "t3-thread"
+    private let written: ThreadID
+
+    public init(_ url: URL, environment: String) throws {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == Self.scheme, parts.user == nil, parts.password == nil,
+              parts.port == nil, parts.query == nil, parts.fragment == nil,
+              parts.percentEncodedPath.hasPrefix("/") else { throw T3Error.invalidThreadLink }
+        var path = parts.percentEncodedPath.dropFirst()
+        switch parts.host {
+        case "v1": break
+        case "v2":
+            guard let slash = path.firstIndex(of: "/"), slash != path.startIndex else { throw T3Error.invalidThreadLink }
+            guard path[..<slash] == environment else { throw T3Error.otherThreadEnvironment }
+            path = path[path.index(after: slash)...]
+        default: throw T3Error.invalidThreadLink
+        }
+        guard let id = ThreadID(String(path)) else { throw T3Error.invalidThreadLink }
+        written = id
+    }
+
+    public func resolve(in snapshot: ShellSnapshot) -> ThreadListing? {
+        if let exact = snapshot.thread(written) { return exact }
+        guard let decoded = written.rawValue.removingPercentEncoding, decoded != written.rawValue,
+              let id = ThreadID(decoded) else { return nil }
+        return snapshot.thread(id)
+    }
 }

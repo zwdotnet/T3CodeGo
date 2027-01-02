@@ -28,7 +28,7 @@ if [[ "$candidate" == true ]]; then
         exit 2
     fi
     case "$lane:$focus" in
-        *:|*:chat|*:layout|device:build|device:attention|device:media|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
+        *:|*:fixes|*:chat|*:layout|device:build|device:attention|device:media|device:test*|iphone:storage|iphone:ui|ipad:ui|iphone:panels|ipad:panels|iphone:test*|ipad:test*) ;;
         *) echo '定点复验的任务和用例不匹配' >&2; exit 2 ;;
     esac
     if [[ "$focus" == test* ]]; then [[ "$focus" =~ ^test[A-Za-z0-9_]+$ ]]; fi
@@ -46,13 +46,13 @@ logs=$(mktemp -d "$PWD/build/evidence/$lane.XXXXXXXX")
     xcodegen --version
     swift --version
     python3 --version
-} 2>&1 | tee "$logs/tools.log"
+} > "$logs/tools.log" 2>&1
 
 logged() {
     local log="$logs/$1.log"
     shift
-    "$@" 2>&1 | tee "$log"
-    if grep -Ei '\.swift:[0-9]+(:[0-9]+)?: warning:|^(swift(c|-frontend|-driver)?|<unknown>):.*warning:' "$log"; then
+    "$@" > "$log" 2>&1
+    if grep -Eiq '\.swift:[0-9]+(:[0-9]+)?: warning:|^(swift(c|-frontend|-driver)?|<unknown>):.*warning:' "$log"; then
         echo "::error::Swift warning in $log"
         exit 1
     fi
@@ -73,12 +73,15 @@ if [[ "$lane" == device ]]; then
         configs=(release)
         if [[ "$focus" == build ]]; then
             configs=(skip)
+        elif [[ "$focus" == fixes ]]; then
+            package_test+=(--filter 'ThreadLinkTests|M2RegressionTests|M4Tests|M6Tests|ChatPresentationTests|DeveloperToolsTests|CodeReviewTests|NotificationTests|LiveWorkspaceTests/testNetworkRestored|M5Tests/test(RejectedWrite|ToolDenials)')
+            expected=44
         elif [[ "$focus" == testCandidateDeveloperTools ]]; then
             package_test+=(--filter DeveloperToolsTests)
-            expected=8
+            expected=9
         elif [[ "$focus" == testCandidateCodeReview ]]; then
             package_test+=(--filter CodeReviewTests)
-            expected=7
+            expected=8
         elif [[ "$focus" == testCandidateNotifications ]]; then
             package_test+=(--filter NotificationTests)
             expected=2
@@ -104,7 +107,7 @@ if [[ "$lane" == device ]]; then
     elif [[ "${INTERACTION_ONLY:-false}" == true ]]; then
         configs=(release)
         package_test+=(--filter M4Tests)
-        expected=5
+        expected=6
     elif [[ "${DELIVERY_ONLY:-false}" == true ]]; then
         configs=(release)
         if [[ -n "${DELIVERY_CASE:-}" ]]; then
@@ -120,7 +123,7 @@ if [[ "$lane" == device ]]; then
         if [[ "$config" == skip ]]; then continue; fi
         logged "spm-$config" "${package_test[@]}" --configuration "$config"
         grep -Eq "Executed $expected tests?, with 0 failures" "$logs/spm-$config.log"
-        if grep -E '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
+        if grep -Eq '(^|: )warning:' "$logs/spm-$config.log"; then exit 1; fi
     done
     for config in Debug Release; do
         logged "device-$config" xcodebuild "${project[@]}" -configuration "$config" \
@@ -175,6 +178,26 @@ PY
     exit 0
 fi
 
+suites=(T3CodeGoTests T3CodeGoUITests)
+methods=all
+if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); methods=testChatPreview; fi
+if [[ "${DELIVERY_ONLY:-false}" == true || "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); methods=; fi
+if [[ "$candidate" == true ]]; then
+    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == layout || "$focus" == chat || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview || "$focus" == testSubagentThreadLink ]]; then
+        suites=(T3CodeGoUITests)
+    elif [[ -n "$focus" && "$focus" != fixes ]]; then
+        suites=(T3CodeGoTests)
+    fi
+    if [[ "${suites[*]}" != *T3CodeGoUITests* ]]; then
+        methods=
+    elif [[ "$focus" == test* ]]; then
+        methods="$focus"
+    else
+        methods=$(python3 scripts/verify-candidate.py "$lane" --methods "$focus")
+    fi
+fi
+
+selected_ui() { [[ "$methods" == all ]] || grep -Fxq "$1" <<< "$methods"; }
 simulator_sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
 xcrun simctl list devices available -j > "$logs/devices.json"
 # 冷启动时 Xcode 可能只列出通用占位项。先从 CoreSimulator 选择与 SDK 对应的运行时。
@@ -191,14 +214,27 @@ if not choices:
     raise SystemExit(f'No available {lane} simulator for {runtime}')
 preferred = 'iPhone 16' if lane == 'iphone' else 'iPad Air 11-inch (M3)'
 device = next((d for d in choices if d['name'] == preferred), choices[0])
-print(device['udid'], device['name'], runtime)
+print(device['deviceTypeIdentifier'], runtime, device['name'])
 PY
-udid=$(cut -d ' ' -f 1 "$logs/simulator.log")
-if [[ "$candidate" == true && "$lane" == ipad ]]; then
+read -r device_type runtime device_name < "$logs/simulator.log"
+udid=$(xcrun simctl create "T3CodeGo-$lane-$(uuidgen)" "$device_type" "$runtime")
+cleanup_simulator() {
+    xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+    xcrun simctl delete "$udid" || true
+    if [[ -n "${keyboard_before:-}" ]]; then
+        defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool "$keyboard_before"
+    elif [[ "${keyboard_before+set}" == set ]]; then
+        defaults delete com.apple.iphonesimulator ConnectHardwareKeyboard || true
+    fi
+}
+trap cleanup_simulator EXIT
+echo "$udid $device_name" >> "$logs/simulator.log"
+if [[ "$lane" == ipad ]] && selected_ui testCandidateKeyboard; then
+    keyboard_before=$(defaults read com.apple.iphonesimulator ConnectHardwareKeyboard 2>/dev/null || true)
     defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
 fi
 xcrun simctl bootstatus "$udid" -b
-if [[ "$candidate" == true && "$focus" == testCandidateQueuedAttachments && "$lane" == iphone ]]; then
+if [[ "$lane" == iphone ]] && selected_ui testCandidateQueuedAttachments; then
     assets=T3CodeGo/Resources/Assets.xcassets
     xcrun simctl addmedia "$udid" "$assets/AppMark.imageset/AppMark.png" "$assets/AppIcon.appiconset/Icon-60@3x.png"
 fi
@@ -246,24 +282,15 @@ collect_candidate() {
     python3 scripts/verify-candidate.py "$lane" "$logs" "$focus"
 }
 
-suites=(T3CodeGoTests T3CodeGoUITests)
-if [[ "${CHAT_ONLY:-false}" == true ]]; then suites=(T3CodeGoUITests); fi
-if [[ "${DELIVERY_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
-if [[ "${INTERACTION_ONLY:-false}" == true ]]; then suites=(T3CodeGoTests); fi
 if [[ "$candidate" == true ]]; then
     # 任一用例中断时也先取回已经生成的截图，复验只选失败项。
-    trap 'collect_candidate interrupted' EXIT
+    trap 'collect_candidate interrupted || true; cleanup_simulator' EXIT
     if [[ "${GITHUB_ACTIONS:-}" == true && "$lane" == ipad && ( "$focus" == testCandidateWorkspace || "$focus" == testCandidateQueuedAttachments ) ]]; then
         sample_workspace_launch &
         launch_sampler=$!
     elif [[ "${GITHUB_ACTIONS:-}" == true && ( "$focus" == panels || "$focus" == testCandidate* ) ]]; then
         sample_ui_stall &
         launch_sampler=$!
-    fi
-    if [[ "$lane" == ipad || "$focus" == ui || "$focus" == layout || "$focus" == chat || "$focus" == panels || "$focus" == testCandidate* || "$focus" == testChatPreview ]]; then
-        suites=(T3CodeGoUITests)
-    elif [[ -n "$focus" ]]; then
-        suites=(T3CodeGoTests)
     fi
 fi
 for suite in "${suites[@]}"; do
@@ -283,6 +310,9 @@ for suite in "${suites[@]}"; do
             if [[ "$focus" == testCandidateNotifications && "$lane" == iphone ]]; then
                 selections+=(-only-testing:T3CodeGoTests/InteractionTests/testNotificationChoicesRequireUnlockAndSubmitOnlyOnce)
             fi
+        elif [[ "$suite" == T3CodeGoTests && "$focus" == fixes ]]; then
+            selected=candidate-fixes
+            selections=(-only-testing:T3CodeGoTests/CandidateStorageTests -only-testing:T3CodeGoTests/InteractionTests)
         elif [[ "$suite" == T3CodeGoTests ]]; then
             selected=candidate-storage
             selections=(-only-testing:T3CodeGoTests/CandidateStorageTests/testPreviousOutboxKeepsDraftIDsAndDispatchModesAcrossUpgrade
@@ -291,7 +321,7 @@ for suite in "${suites[@]}"; do
         else
             selected="candidate-ui-$lane"
             if [[ "$focus" == panels || ( "$lane" == ipad && ( "$focus" == chat || "$focus" == layout ) ) ]]; then selected="candidate-panels-$lane"; fi
-            methods=$(python3 scripts/verify-candidate.py "$lane" --methods "$focus")
+            if [[ "$focus" == fixes ]]; then selected="candidate-panels-$lane"; fi
             selections=()
             while IFS= read -r method; do
                 selections+=(-only-testing:"$suite/$suite/$method")
@@ -328,8 +358,8 @@ summary = json.loads(Path(sys.argv[1]).read_text())
 selection = sys.argv[2]
 expected = int(sys.argv[4]) if selection.startswith(('single-', 'candidate-ui-', 'candidate-panels-')) else {
     'T3CodeGoTests': 25, 'T3CodeGoUITests': 3, 'T3CodeGoUITests/T3CodeGoUITests/testChatPreview': 1,
-    'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 3,
-    'candidate-storage': 3
+    'delivery-iphone': 6, 'delivery-ipad': 1, 'interactions': 5,
+    'candidate-storage': 3, 'candidate-fixes': 13
 }[selection]
 assert summary['passedTests'] >= expected, summary
 assert summary['failedTests'] == 0 and summary['skippedTests'] == 0, summary
@@ -343,9 +373,9 @@ PY
 done
 
 if [[ "$candidate" == true ]]; then
-    trap - EXIT
+    trap cleanup_simulator EXIT
     collect_candidate
-    if [[ ! -d "$logs/screenshots" || "$focus" == panels || ( "$lane" == ipad && ( "$focus" == chat || "$focus" == layout ) ) || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
+    if [[ ! -d "$logs/screenshots" || "$focus" == fixes || "$focus" == panels || ( "$lane" == ipad && ( "$focus" == chat || "$focus" == layout ) ) || ( "$focus" == test* && "$focus" != testChatPreview ) ]]; then exit 0; fi
 fi
 if [[ "${INTERACTION_ONLY:-false}" == true ]]; then exit 0; fi
 if [[ "${DELIVERY_ONLY:-false}" == true ]]; then

@@ -227,6 +227,7 @@ extension ReviewSession {
         // 分支可能分页，多仓库核对也需要时间。紧贴提交再读本地 HEAD、引用摘要和未提交状态。
         let finalStatus = try await send(RefreshGit(cwd: cwd, localOnly: true))
         guard fresh.status.matches(finalStatus) else { throw T3Error.reviewChanged }
+        let destination: GitStatus
         switch plan.action {
         case .create(let base, let name):
             let create = CreateWorktree(cwd: cwd, refName: base.name, newRefName: name)
@@ -250,12 +251,15 @@ extension ReviewSession {
                 let after = try await repository(fresh.location)
                 guard receipt.refName == plan.branch, after.verified, after.status.refName == plan.branch,
                       !after.status.dirty else { throw T3Error.gitUnconfirmed }
+                destination = after.status
             } catch T3Error.gitDenied { throw T3Error.gitDenied }
             catch { throw T3Error.gitUnconfirmed }
             if !fresh.location.primary { return .switched(branch: plan.branch, path: cwd) }
             // checkout 和线程元数据是两个独立提交。中间失权或桌面先切换时，保留电脑实际结果。
             do { try await checkWrite() } catch { throw T3Error.bindingUnconfirmed }
-        case .bind: break
+        case .bind:
+            guard let verified = plan.destination else { throw T3Error.reviewChanged }
+            destination = verified
         }
         guard let path = plan.path else { throw T3Error.reviewChanged }
         let binding = ReviewLocation.same(path, target.projectRoot) ? nil : path
@@ -263,7 +267,7 @@ extension ReviewSession {
         do {
             let status = try await send(RefreshGit(cwd: path, localOnly: true))
             guard status.refName == plan.branch, ReviewLocation.same(status.workingTree.rootPath, path),
-                  plan.destination?.matches(status) ?? !status.dirty else { throw T3Error.reviewChanged }
+                  destination.matches(status) else { throw T3Error.reviewChanged }
             _ = try await send(command)
             let result = try await transport.reviewShell(target: target, epoch: epoch, writing: false)
             guard let updated = result.thread(target.scope.threadId), updated.projectId == target.projectID,
@@ -271,7 +275,8 @@ extension ReviewSession {
                 throw T3Error.bindingUnconfirmed
             }
             return .switched(branch: plan.branch, path: path)
-        } catch T3Error.gitDenied { throw T3Error.gitDenied }
+        } catch T3Error.reviewChanged { throw T3Error.reviewChanged }
+        catch T3Error.gitDenied { throw T3Error.gitDenied }
         catch { throw T3Error.bindingUnconfirmed }
     }
 }

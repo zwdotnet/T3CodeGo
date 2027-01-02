@@ -123,6 +123,21 @@ final class CodeReviewTests: XCTestCase {
         XCTAssertEqual(body["branch"] as? String, "next")
     }
 
+    func testCheckoutStopsBeforeBindingIfDesktopAdvancesSameBranch() async throws {
+        let peer = ReviewPeer()
+        let session = try await client(peer)
+        let repo = try await session.repository(session.primary)
+        let ref = try XCTUnwrap(repo.refs.first { $0.name == "next" })
+        let plan = try await session.prepare(.checkout(ref), in: repo)
+        await peer.set(.advanceAfterCheckout)
+        do { _ = try await session.execute(plan); XCTFail("不能绑定已经变化的 HEAD") }
+        catch { XCTAssertEqual(error as? T3Error, .reviewChanged) }
+        let writes = await peer.writes
+        XCTAssertEqual(writes, ["vcs.switchRef"])
+        let shell = try await peer.snapshot()
+        XCTAssertEqual(shell.threads.first?.branch, "main")
+    }
+
     func testCreationRejectionAndLostReceiptNeverReplay() async throws {
         let peer = ReviewPeer()
         let session = try await client(peer)
@@ -166,7 +181,7 @@ final class CodeReviewTests: XCTestCase {
 }
 
 private actor ReviewPeer: ReviewTransport {
-    enum Condition { case ready, dirty, changed, denied, busy, moved, refused, lost }
+    enum Condition { case ready, dirty, changed, denied, busy, moved, refused, lost, advanceAfterCheckout }
     private var condition = Condition.ready
     private var branch = "main"
     private var threadBranch = "main"
@@ -192,6 +207,7 @@ private actor ReviewPeer: ReviewTransport {
 
     func reviewShell(target: ReviewTarget, epoch: UUID, writing: Bool) throws -> ShellSnapshot {
         if condition == .denied { throw T3Error.gitDenied }
+        if writing, branch == "next", condition == .advanceAfterCheckout { condition = .changed }
         return try snapshot()
     }
 

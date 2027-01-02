@@ -737,19 +737,27 @@ public final class LocalCacheDatabase {
     public func deleteServer(serverId: String) {
         guard !isDemoMode else { return }
         queue.async { [weak self] in
-            guard let self = self else { return }
-            self.performTransactionLocked { db in
-                for table in ["cached_sessions", "cached_messages", "session_ui_state", "bookmarked_messages"] {
-                    var stmt: OpaquePointer?
-                    defer { sqlite3_finalize(stmt) }
-                    guard sqlite3_prepare_v2(db, "DELETE FROM \(table) WHERE server_id = ?;", -1, &stmt, nil) == SQLITE_OK else {
-                        return false
-                    }
-                    self.bindText(stmt, index: 1, value: serverId)
-                    guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+            _ = self?.deleteServerLocked(serverId)
+        }
+    }
+
+    public func deleteServerSync(serverId: String) -> Bool {
+        guard !isDemoMode else { return false }
+        return queue.sync { deleteServerLocked(serverId) }
+    }
+
+    private func deleteServerLocked(_ serverId: String) -> Bool {
+        performTransactionLocked { db in
+            for table in ["cached_sessions", "cached_messages", "session_ui_state", "bookmarked_messages"] {
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, "DELETE FROM \(table) WHERE server_id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                    return false
                 }
-                return true
+                self.bindText(stmt, index: 1, value: serverId)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
             }
+            return true
         }
     }
 

@@ -78,6 +78,12 @@ public struct TerminalItem: Decodable, Identifiable, Sendable {
     public let pid: Int?
     public let worktreePath: String?
     public var title: String { label.isEmpty ? terminalId : label }
+
+    func sameProcess(as other: TerminalItem) -> Bool {
+        guard let pid, pid > 0 else { return false }
+        return threadId == other.threadId && id == other.id && status == .running && other.status == .running &&
+            pid == other.pid && ReviewLocation.same(cwd, other.cwd) && ReviewLocation.same(worktreePath, other.worktreePath)
+    }
 }
 
 struct TerminalMetadata: Decodable, Sendable {
@@ -165,6 +171,7 @@ final class TerminalWatch {
     private var status: TerminalItem.Status?
     private var exitCode: Int?
     private var sequence: UInt64?
+    private var expectedProcess: TerminalItem?
     private(set) var process: UUID?
     private(set) var pid: Int?
 
@@ -177,6 +184,7 @@ final class TerminalWatch {
     func select(_ terminalID: String?, interacting: Bool) {
         selected = terminalID
         interactive = interacting
+        expectedProcess = interacting ? items.first { $0.id == terminalID } : nil
         buffer = TerminalBuffer()
         status = nil
         process = nil
@@ -184,6 +192,11 @@ final class TerminalWatch {
         sequence = nil
         exitCode = nil
         issue = nil
+    }
+
+    var selectionValid: Bool {
+        guard let selected, let item = items.first(where: { $0.id == selected }) else { return false }
+        return !interactive || expectedProcess?.sameProcess(as: item) == true
     }
 
     func apply(_ event: TerminalEvent) throws {
@@ -200,10 +213,10 @@ final class TerminalWatch {
             resize(cols: snapshot.cols, rows: snapshot.rows)
             buffer.append(snapshot.history)
             process = nil
-            if interactive, status == .running {
+            if interactive {
+                guard selectionValid, status == .running else { throw T3Error.terminalChanged }
                 guard snapshot.supportsConditionalWrites == true else { throw T3Error.terminalUnsupported }
-                guard let pid, pid > 0,
-                      let item = items.first(where: { $0.id == selected }), item.pid == pid,
+                guard let item = expectedProcess, item.pid == pid,
                       ReviewLocation.same(snapshot.cwd, item.cwd), ReviewLocation.same(snapshot.worktreePath, item.worktreePath),
                       event.type == "snapshot" else { throw T3Error.terminalChanged }
                 process = UUID()
@@ -226,6 +239,8 @@ final class TerminalWatch {
             if let prefix = event.pendingControlSequence { buffer.append(prefix) }
         case "exited", "closed", "error":
             process = nil
+            interactive = false
+            expectedProcess = nil
             status = event.type == "error" ? .error : .exited
             exitCode = event.exitCode
         default: throw T3Error.invalidResponse
